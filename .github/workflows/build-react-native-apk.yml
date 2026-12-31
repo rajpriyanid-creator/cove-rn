@@ -1,0 +1,54 @@
+name: Build Cove React Native APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/build-react-native-apk.yml'
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (required by Expo SDK 52 / AGP)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install mobile dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Generate native Android project (with SQLCipher & ProGuard)
+        run: npx expo prebuild --platform android --non-interactive --clean
+
+      - name: Build optimized arm64-v8a Release APK (unsigned debug key)
+        working-directory: mobile/android
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=768m
+        run: |
+          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
+          ls -lh app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload Cove Optimized Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cove-ReactNative-OLED-APK
+          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30

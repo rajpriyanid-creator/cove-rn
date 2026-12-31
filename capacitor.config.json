@@ -1,0 +1,14 @@
+{
+  "appId": "app.cove.messenger",
+  "appName": "Cove",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}
