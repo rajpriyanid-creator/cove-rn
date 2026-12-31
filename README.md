@@ -1,20 +1,21 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# Cove — Mobile (React Native / Expo SDK 52)
 
-# Run and deploy your AI Studio app
+Standalone Android mobile app built with **Expo SDK 52 + React Native 0.76**, pure OLED black UI, **SQLCipher AES-256** (`expo-sqlite`) keyed via **Android Keystore** (`expo-secure-store`), `FLAG_SECURE` screen capture blocking, and ProGuard/R8 shrinking.
 
-This contains everything you need to run your app locally.
+## Build APK (Lowest Data — GitHub Actions)
 
-View your app in AI Studio: https://ai.studio/apps/fa2aea4b-2218-4400-95c3-1615bae001b5
+Workflow: [`.github/workflows/build-react-native-apk.yml`](.github/workflows/build-react-native-apk.yml)
 
-## Run Locally
+1. Push changes under `mobile/` (or trigger **Run workflow** manually in **Actions → Build Cove React Native APK**).
+2. Download artifact **`Cove-ReactNative-OLED-APK`** (`app-release.apk`, single-ABI `arm64-v8a`).
 
-**Prerequisites:**  Node.js
+See [`docs/REACT_NATIVE_APK_GUIDE.md`](docs/REACT_NATIVE_APK_GUIDE.md) for local/EAS build options and security boundaries.
 
+## Local Development
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+```bash
+cd mobile
+npm install --legacy-peer-deps
+npx expo prebuild --platform android --clean
+npx expo run:android
+```

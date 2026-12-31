@@ -1,6 +1,0 @@
-{
-  "name": "Cove",
-  "description": "A private, local-first, end-to-end encrypted one-to-one messenger and media vault.",
-  "requestFramePermissions": ["camera", "microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
