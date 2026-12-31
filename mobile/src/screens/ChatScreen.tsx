@@ -2,11 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   FlatList,
-  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -17,33 +17,35 @@ import { Audio } from 'expo-av';
 import * as Haptics from 'expo-haptics';
 import {
   Camera,
-  Check,
-  CheckCheck,
+  CornerUpLeft,
   KeyRound,
   Lock,
   Mic,
+  Pencil,
   Phone,
-  Play,
-  RotateCw,
   Send,
   Server,
   ShieldCheck,
+  Star,
   Trash2,
   Video,
   X,
 } from 'lucide-react-native';
 import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
-import { VoiceNoteBubble } from '../components/VoiceNoteBubble';
+import { SwipeableMessageBubble } from '../components/SwipeableMessageBubble';
 import { persistMediaToVault } from '../core/media';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
 import {
   ensureRelaySession,
   persistPairedPeer,
   sendEncryptedMessage,
+  sendMessageDelete,
+  sendMessageEdit,
   sendReadReceipt,
 } from '../core/session';
 import {
   AppSettings,
+  deleteMessageById,
   generateId,
   getPrimaryPeer,
   listMessages,
@@ -54,26 +56,30 @@ import {
   saveMediaItem,
   saveMessage,
   StoredMessage,
+  toggleMessageStar,
+  updateMessageText,
 } from '../core/storage';
 import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
 
-type ChatFilter = 'all' | 'sent' | 'received' | 'media';
+type ChatFilter = 'all' | 'sent' | 'received' | 'media' | 'starred';
 
 const CHAT_FILTERS: { key: ChatFilter; label: string }[] = [
   { key: 'all', label: 'ALL' },
   { key: 'sent', label: 'SENT' },
   { key: 'received', label: 'RECEIVED' },
   { key: 'media', label: 'MEDIA' },
+  { key: 'starred', label: 'STARRED' },
 ];
 
 interface ChatScreenProps {
   onOpenSnap?: () => void;
-  pendingSnap?: { uri: string; kind: 'photo' | 'video' } | null;
+  pendingSnap?: { id: string; uri: string; kind: 'photo' | 'video' } | null;
   onConsumePendingSnap?: () => void;
   profileVersion?: number;
   refreshToken?: number;
   onPeerChanged?: (peer: PairedPeer | null) => void;
+  onMediaChanged?: () => void;
 }
 
 export function ChatScreen({
@@ -83,16 +89,22 @@ export function ChatScreen({
   profileVersion = 0,
   refreshToken = 0,
   onPeerChanged,
+  onMediaChanged,
 }: ChatScreenProps) {
   const insets = useSafeAreaInsets();
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingThrottleRef = useRef(0);
+  const peerTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recordingRef = useRef<Audio.Recording | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const draftInitRef = useRef(false);
+  const consumedSnapIdRef = useRef<string | null>(null);
+  const profileRef = useRef<LocalProfile | null>(null);
+  const peerRef = useRef<PairedPeer | null>(null);
+  const msgCountRef = useRef(0);
+
   const [hydrated, setHydrated] = useState(false);
-  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
-  const [voiceSec, setVoiceSec] = useState(0);
   const [profile, setProfile] = useState<LocalProfile | null>(null);
   const [settings, setSettings] = useState<AppSettings>({
     screenshotProtection: true,
@@ -104,7 +116,11 @@ export function ChatScreen({
   const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
   const [draft, setDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<StoredMessage | null>(null);
+  const [editingTarget, setEditingTarget] = useState<StoredMessage | null>(null);
+  const [actionTarget, setActionTarget] = useState<StoredMessage | null>(null);
   const [viewerMedia, setViewerMedia] = useState<ViewerMediaPayload | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceSec, setVoiceSec] = useState(0);
   const [relayState, setRelayState] = useState<RelayConnectionState>(relayClient.connectionState);
   const [peerOnline, setPeerOnline] = useState(false);
   const [peerTyping, setPeerTyping] = useState(false);
@@ -124,6 +140,8 @@ export function ChatScreen({
       getPrimaryPeer(),
       loadSettings(),
     ]);
+    profileRef.current = p;
+    peerRef.current = primaryPeer;
     setProfile(p);
     setSettings(s);
     if (!draftInitRef.current) {
@@ -134,7 +152,12 @@ export function ChatScreen({
     onPeerChanged?.(primaryPeer);
     if (primaryPeer) {
       const list = await listMessages(primaryPeer.deviceId);
+      const grew = list.length > msgCountRef.current;
+      msgCountRef.current = list.length;
       setMessages(list);
+      if (grew && chatFilter === 'all') {
+        requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+      }
       if (s.readReceipts && relayClient.isRegistered) {
         const unreadIds = list
           .filter((m) => m.direction === 'received' && m.status !== 'read')
@@ -144,12 +167,13 @@ export function ChatScreen({
         }
       }
     } else {
+      msgCountRef.current = 0;
       setMessages([]);
       setPeerOnline(false);
       setPeerTyping(false);
     }
     setHydrated(true);
-  }, [onPeerChanged]);
+  }, [onPeerChanged, chatFilter]);
 
   useEffect(() => {
     hydrate();
@@ -158,6 +182,7 @@ export function ChatScreen({
   useEffect(() => {
     return () => {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
       if (recTimerRef.current) clearInterval(recTimerRef.current);
       if (recordingRef.current) {
         recordingRef.current.stopAndUnloadAsync().catch(() => {});
@@ -176,27 +201,32 @@ export function ChatScreen({
         }
       },
       onPresence: (deviceId, online) => {
-        if (peer && deviceId === peer.deviceId) setPeerOnline(online);
+        if (peerRef.current && deviceId === peerRef.current.deviceId) setPeerOnline(online);
       },
       onTyping: (fromDeviceId, isTyping) => {
-        if (peer && fromDeviceId === peer.deviceId) setPeerTyping(isTyping);
-      },
-      onPeerPaired: async (remotePeer, conversationId) => {
-        const p = profile ?? (await loadProfile());
-        const saved = await persistPairedPeer(p, remotePeer, conversationId);
-        setPeer(saved);
-        onPeerChanged?.(saved);
-        setGeneratedCode(null);
+        if (peerRef.current && fromDeviceId === peerRef.current.deviceId) {
+          setPeerTyping(isTyping);
+          if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
+          if (isTyping) {
+            peerTypingTimerRef.current = setTimeout(() => setPeerTyping(false), 4000);
+          }
+        }
       },
     });
     return unsub;
-  }, [peer, profile, onPeerChanged]);
+  }, []);
 
-  // Handle Snap sent from camera tab (uploads encrypted blob & renders immediately!)
+  // Deterministic single-send guard: consumes snap ID synchronously BEFORE any await
   useEffect(() => {
     if (!pendingSnap || !hydrated) return;
-    if (!profile || !peer) {
-      onConsumePendingSnap?.();
+    if (consumedSnapIdRef.current === pendingSnap.id) return;
+    consumedSnapIdRef.current = pendingSnap.id;
+    const snap = pendingSnap;
+    onConsumePendingSnap?.();
+
+    const p = profileRef.current;
+    const pr = peerRef.current;
+    if (!p || !pr) {
       Alert.alert('Pair a device first', 'Pair with your contact to send Snaps. Your capture is saved in Vault.');
       return;
     }
@@ -204,36 +234,39 @@ export function ChatScreen({
     (async () => {
       const msg: StoredMessage = {
         id: await generateId('msg'),
-        peerId: peer.deviceId,
-        senderId: profile.deviceId,
+        peerId: pr.deviceId,
+        senderId: p.deviceId,
         direction: 'sent',
-        text: pendingSnap.kind === 'video' ? 'Video Snap' : 'Photo Snap',
+        text: snap.kind === 'video' ? 'Video Snap' : 'Photo Snap',
         replyToId: null,
         replyPreview: null,
-        mediaId: pendingSnap.uri,
-        mediaKind: pendingSnap.kind,
+        mediaId: snap.uri,
+        mediaKind: snap.kind,
         status: 'pending',
+        editedAt: null,
+        starred: false,
         createdAt: Date.now(),
       };
       await saveMessage(msg);
+      msgCountRef.current += 1;
       setMessages((prev) => [...prev, msg]);
-      onConsumePendingSnap?.();
       requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
 
       try {
-        const status = await sendEncryptedMessage(peer, msg, 'snap', pendingSnap.kind);
+        const status = await sendEncryptedMessage(pr, msg, 'snap', snap.kind);
         setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
       } catch (err) {
         setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
         Alert.alert('Snap upload failed', err instanceof Error ? err.message : 'Will retry when connected');
       }
     })();
-  }, [pendingSnap, hydrated, profile, peer, onConsumePendingSnap]);
+  }, [pendingSnap, hydrated, onConsumePendingSnap]);
 
   const filteredMessages = useMemo(() => {
     if (chatFilter === 'all') return messages;
     if (chatFilter === 'sent') return messages.filter((m) => m.direction === 'sent');
     if (chatFilter === 'received') return messages.filter((m) => m.direction === 'received');
+    if (chatFilter === 'starred') return messages.filter((m) => m.starred);
     return messages.filter((m) => Boolean(m.mediaId || m.mediaKind));
   }, [messages, chatFilter]);
 
@@ -241,6 +274,7 @@ export function ChatScreen({
     setIsPairingBusy(true);
     try {
       const p = await ensureRelaySession();
+      profileRef.current = p;
       setProfile(p);
       const invite = await relayClient.createInvite();
       setGeneratedCode(invite.code);
@@ -261,9 +295,11 @@ export function ChatScreen({
     setIsPairingBusy(true);
     try {
       const p = await ensureRelaySession();
+      profileRef.current = p;
       setProfile(p);
       const res = await relayClient.acceptInvite(clean);
       const saved = await persistPairedPeer(p, res.peer, res.conversationId);
+      peerRef.current = saved;
       setPeer(saved);
       onPeerChanged?.(saved);
       setPairCodeInput('');
@@ -311,6 +347,7 @@ export function ChatScreen({
     setServerError(null);
     try {
       const updated = await ensureRelaySession(clean);
+      profileRef.current = updated;
       setProfile(updated);
       setServerModalVisible(false);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
@@ -327,26 +364,53 @@ export function ChatScreen({
 
   const handleDraftChange = (val: string) => {
     setDraft(val);
-    if (settings.typingIndicator && peer?.conversationId && relayState === 'connected') {
-      relayClient.sendTyping(peer.deviceId, peer.conversationId, val.length > 0);
+    const pr = peerRef.current;
+    if (!editingTarget && settings.typingIndicator && pr?.conversationId && relayState === 'connected') {
+      const now = Date.now();
+      if (val.length > 0 && now - typingThrottleRef.current > 1800) {
+        typingThrottleRef.current = now;
+        relayClient.sendTyping(pr.deviceId, pr.conversationId, true);
+      }
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       typingTimerRef.current = setTimeout(() => {
-        if (peer.conversationId) {
-          relayClient.sendTyping(peer.deviceId, peer.conversationId, false);
-        }
+        if (pr.conversationId) relayClient.sendTyping(pr.deviceId, pr.conversationId, false);
       }, 2000);
     }
   };
 
   const handleSend = useCallback(async () => {
     const text = draft.trim();
-    if (!text || !profile || !peer) return;
+    const p = profileRef.current;
+    const pr = peerRef.current;
+    if (!text || !p || !pr) return;
 
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+
+    if (editingTarget) {
+      const target = editingTarget;
+      const editedAt = Date.now();
+      setEditingTarget(null);
+      setDraft('');
+      await updateMessageText(target.id, text, editedAt);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === target.id
+            ? { ...m, text, editedAt }
+            : m.replyToId === target.id
+              ? { ...m, replyPreview: text.slice(0, 60) }
+              : m,
+        ),
+      );
+      if (relayClient.isRegistered) {
+        sendMessageEdit(pr, target.id, text, editedAt).catch(() => {});
+      }
+      return;
+    }
+
     const msg: StoredMessage = {
       id: await generateId('msg'),
-      peerId: peer.deviceId,
-      senderId: profile.deviceId,
+      peerId: pr.deviceId,
+      senderId: p.deviceId,
       direction: 'sent',
       text,
       replyToId: replyTarget?.id ?? null,
@@ -354,51 +418,136 @@ export function ChatScreen({
       mediaId: null,
       mediaKind: null,
       status: 'pending',
+      editedAt: null,
+      starred: false,
       createdAt: Date.now(),
     };
 
     setDraft('');
     setReplyTarget(null);
-    if (settings.typingIndicator && peer.conversationId) {
-      relayClient.sendTyping(peer.deviceId, peer.conversationId, false);
+    if (settings.typingIndicator && pr.conversationId) {
+      relayClient.sendTyping(pr.deviceId, pr.conversationId, false);
     }
     await saveMessage(msg);
+    msgCountRef.current += 1;
     setMessages((prev) => [...prev, msg]);
     requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
 
     try {
-      const nextStatus = await sendEncryptedMessage(peer, msg);
+      const nextStatus = await sendEncryptedMessage(pr, msg);
       setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: nextStatus } : m)));
     } catch {
       setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
     }
-  }, [draft, profile, peer, replyTarget, settings.typingIndicator]);
+  }, [draft, editingTarget, replyTarget, settings.typingIndicator]);
 
-  const handleRetryMessage = useCallback(
-    async (item: StoredMessage) => {
-      if (!peer) return;
-      try {
-        const status = await sendEncryptedMessage(
-          peer,
-          item,
-          item.mediaId ? 'snap' : 'text',
-          item.mediaKind ?? undefined,
-        );
-        setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status } : m)));
-      } catch (err) {
-        Alert.alert('Retry failed', err instanceof Error ? err.message : 'Check server connection');
-      }
-    },
-    [peer],
-  );
+  const handleRetryMessage = useCallback(async (item: StoredMessage) => {
+    const pr = peerRef.current;
+    if (!pr) return;
+    try {
+      const status = await sendEncryptedMessage(
+        pr,
+        item,
+        item.mediaId ? 'snap' : 'text',
+        item.mediaKind ?? undefined,
+      );
+      setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status } : m)));
+    } catch (err) {
+      Alert.alert('Retry failed', err instanceof Error ? err.message : 'Check server connection');
+    }
+  }, []);
+
+  const handleReply = useCallback((item: StoredMessage) => {
+    setEditingTarget(null);
+    setReplyTarget(item);
+  }, []);
+
+  const handleOpenActions = useCallback((item: StoredMessage) => {
+    setActionTarget(item);
+  }, []);
+
+  const handleOpenMedia = useCallback((item: StoredMessage) => {
+    if (!item.mediaId) return;
+    setViewerMedia({
+      uri: item.mediaId,
+      kind: item.mediaKind === 'video' ? 'video' : 'photo',
+      title: item.text || (item.mediaKind === 'video' ? 'Video Snap' : 'Photo Snap'),
+    });
+  }, []);
+
+  const handleActionStar = async () => {
+    const item = actionTarget;
+    if (!item) return;
+    const next = !item.starred;
+    setActionTarget(null);
+    await Haptics.selectionAsync().catch(() => {});
+    await toggleMessageStar(item.id, next);
+    setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, starred: next } : m)));
+  };
+
+  const handleActionEdit = () => {
+    const item = actionTarget;
+    if (!item) return;
+    setActionTarget(null);
+    setReplyTarget(null);
+    setEditingTarget(item);
+    setDraft(item.text);
+  };
+
+  const performDelete = async (item: StoredMessage, forEveryone: boolean) => {
+    const pr = peerRef.current;
+    const res = await deleteMessageById(item.id, true);
+    setMessages((prev) =>
+      prev
+        .filter((m) => m.id !== item.id)
+        .map((m) => (m.replyToId === item.id ? { ...m, replyPreview: 'Deleted message' } : m)),
+    );
+    if (replyTarget?.id === item.id) setReplyTarget(null);
+    if (editingTarget?.id === item.id) {
+      setEditingTarget(null);
+      setDraft('');
+    }
+    if (res.deletedMedia) onMediaChanged?.();
+    if (forEveryone && pr && relayClient.isRegistered) {
+      sendMessageDelete(pr, item.id).catch(() => {});
+    }
+  };
+
+  const handleActionDelete = () => {
+    const item = actionTarget;
+    if (!item) return;
+    setActionTarget(null);
+    const isSent = item.direction === 'sent';
+    const buttons = [
+      { text: 'Cancel', style: 'cancel' as const },
+      {
+        text: 'Delete for me',
+        style: 'destructive' as const,
+        onPress: () => {
+          performDelete(item, false);
+        },
+      },
+    ];
+    if (isSent) {
+      buttons.push({
+        text: 'Delete for everyone',
+        style: 'destructive' as const,
+        onPress: () => {
+          performDelete(item, true);
+        },
+      });
+    }
+    Alert.alert('Delete message', 'Choose how to remove this message.', buttons);
+  };
 
   const handleCall = async (kind: 'audio' | 'video') => {
-    if (!peer) return;
+    const pr = peerRef.current;
+    if (!pr) return;
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
       await webrtcCallManager.startOutgoingCall({
-        peerId: peer.deviceId,
-        peerName: peer.displayName,
+        peerId: pr.deviceId,
+        peerName: pr.displayName,
         kind,
       });
     } catch (err) {
@@ -420,7 +569,7 @@ export function ChatScreen({
   };
 
   const handleStartVoice = async () => {
-    if (!peer || !profile || isRecordingVoice) return;
+    if (!peerRef.current || !profileRef.current || isRecordingVoice) return;
     try {
       const perm = await Audio.requestPermissionsAsync();
       if (!perm.granted) {
@@ -452,19 +601,19 @@ export function ChatScreen({
     recordingRef.current = null;
     setIsRecordingVoice(false);
     setVoiceSec(0);
-    if (rec) {
-      await rec.stopAndUnloadAsync().catch(() => {});
-    }
+    if (rec) await rec.stopAndUnloadAsync().catch(() => {});
   };
 
   const handleSendVoice = async () => {
     const rec = recordingRef.current;
     const duration = voiceSec;
+    const p = profileRef.current;
+    const pr = peerRef.current;
     stopRecTimer();
     recordingRef.current = null;
     setIsRecordingVoice(false);
     setVoiceSec(0);
-    if (!rec || !peer || !profile) return;
+    if (!rec || !p || !pr) return;
 
     try {
       await rec.stopAndUnloadAsync();
@@ -487,11 +636,12 @@ export function ChatScreen({
         direction: 'sent',
         createdAt: Date.now(),
       });
+      onMediaChanged?.();
 
       const msg: StoredMessage = {
         id: await generateId('msg'),
-        peerId: peer.deviceId,
-        senderId: profile.deviceId,
+        peerId: pr.deviceId,
+        senderId: p.deviceId,
         direction: 'sent',
         text: title,
         replyToId: replyTarget?.id ?? null,
@@ -499,16 +649,19 @@ export function ChatScreen({
         mediaId: stored.uri,
         mediaKind: 'audio',
         status: 'pending',
+        editedAt: null,
+        starred: false,
         createdAt: Date.now(),
       };
 
       setReplyTarget(null);
       await saveMessage(msg);
+      msgCountRef.current += 1;
       setMessages((prev) => [...prev, msg]);
       requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
 
       try {
-        const status = await sendEncryptedMessage(peer, msg, 'snap', 'audio');
+        const status = await sendEncryptedMessage(pr, msg, 'snap', 'audio');
         setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
       } catch {
         setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
@@ -519,104 +672,16 @@ export function ChatScreen({
   };
 
   const renderMessage = useCallback(
-    ({ item }: { item: StoredMessage }) => {
-      const isSent = item.direction === 'sent';
-      const hasMedia = Boolean(item.mediaId);
-      const isVideo = item.mediaKind === 'video';
-
-      return (
-        <Pressable
-          onLongPress={() => {
-            Haptics.selectionAsync().catch(() => {});
-            setReplyTarget(item);
-          }}
-          style={[styles.bubbleRow, isSent ? styles.rowEnd : styles.rowStart]}
-        >
-          <View
-            style={[
-              styles.bubble,
-              isSent ? styles.bubbleSent : styles.bubbleReceived,
-              hasMedia && styles.mediaBubble,
-            ]}
-          >
-            {item.replyPreview && (
-              <View style={styles.replyQuote}>
-                <Text style={styles.replyQuoteText} numberOfLines={1}>
-                  {item.replyPreview}
-                </Text>
-              </View>
-            )}
-
-            {hasMedia && item.mediaId ? (
-              item.mediaKind === 'audio' ? (
-                <VoiceNoteBubble uri={item.mediaId} label={item.text} />
-              ) : (
-                <Pressable
-                  onPress={() =>
-                    setViewerMedia({
-                      uri: item.mediaId as string,
-                      kind: isVideo ? 'video' : 'photo',
-                      title: item.text || (isVideo ? 'Video Snap' : 'Photo Snap'),
-                    })
-                  }
-                  style={styles.mediaPreviewBox}
-                >
-                  {isVideo ? (
-                    <View style={styles.videoTile}>
-                      <View style={styles.playCircle}>
-                        <Play size={22} color={colors.accentText} fill={colors.accentText} />
-                      </View>
-                      <Text style={styles.videoLabel}>Tap to play video</Text>
-                    </View>
-                  ) : (
-                    <Image
-                      source={{ uri: item.mediaId }}
-                      style={styles.photoThumb}
-                      resizeMode="cover"
-                    />
-                  )}
-                </Pressable>
-              )
-            ) : (
-              <Text style={styles.msgText}>{item.text}</Text>
-            )}
-
-            <View style={styles.msgFooter}>
-              {isSent && (item.status === 'failed' || item.status === 'pending') && (
-                <Pressable onPress={() => handleRetryMessage(item)} style={styles.retryBtn}>
-                  <RotateCw size={11} color={item.status === 'failed' ? colors.danger : colors.textMuted} />
-                </Pressable>
-              )}
-              <Text style={styles.msgTime}>
-                {new Date(item.createdAt).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </Text>
-              {isSent &&
-                (item.status === 'read' || item.status === 'delivered' ? (
-                  <CheckCheck
-                    size={12}
-                    color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
-                  />
-                ) : (
-                  <Check
-                    size={12}
-                    color={
-                      item.status === 'sent'
-                        ? colors.textSecondary
-                        : item.status === 'failed'
-                          ? colors.danger
-                          : colors.textMuted
-                    }
-                  />
-                ))}
-            </View>
-          </View>
-        </Pressable>
-      );
-    },
-    [handleRetryMessage],
+    ({ item }: { item: StoredMessage }) => (
+      <SwipeableMessageBubble
+        item={item}
+        onReply={handleReply}
+        onOpenActions={handleOpenActions}
+        onOpenMedia={handleOpenMedia}
+        onRetry={handleRetryMessage}
+      />
+    ),
+    [handleReply, handleOpenActions, handleOpenMedia, handleRetryMessage],
   );
 
   const statusColor = peer
@@ -737,7 +802,12 @@ export function ChatScreen({
         </View>
       ) : (
         <>
-          <View style={styles.filterBar}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.filterBarScroll}
+            contentContainerStyle={styles.filterBar}
+          >
             {CHAT_FILTERS.map((f) => {
               const active = chatFilter === f.key;
               return (
@@ -755,22 +825,16 @@ export function ChatScreen({
                 </Pressable>
               );
             })}
-          </View>
+          </ScrollView>
 
           <FlatList
             ref={listRef}
             data={filteredMessages}
             keyExtractor={(item) => item.id}
             renderItem={renderMessage}
-            removeClippedSubviews
             initialNumToRender={20}
-            maxToRenderPerBatch={15}
+            maxToRenderPerBatch={14}
             windowSize={9}
-            onContentSizeChange={() => {
-              if (chatFilter === 'all' && filteredMessages.length > 0) {
-                listRef.current?.scrollToEnd({ animated: false });
-              }
-            }}
             contentContainerStyle={
               filteredMessages.length === 0 ? styles.emptyChatWrap : styles.chatList
             }
@@ -781,23 +845,34 @@ export function ChatScreen({
                 </Text>
                 <Text style={styles.emptyChatSub}>
                   {chatFilter === 'all'
-                    ? 'Messages, snaps, and calls are secured directly between your devices.'
-                    : `No ${chatFilter} items yet.`}
+                    ? 'Swipe right on any message to reply, or long-press for edit, star, and delete.'
+                    : `No ${chatFilter} messages yet.`}
                 </Text>
               </View>
             }
           />
 
-          {replyTarget && (
+          {(replyTarget || editingTarget) && (
             <View style={styles.replyBar}>
               <View style={styles.replyBarTextWrap}>
-                <Text style={styles.replyBarLabel}>REPLYING TO</Text>
+                <Text style={styles.replyBarLabel}>
+                  {editingTarget ? 'EDITING MESSAGE' : 'REPLYING TO'}
+                </Text>
                 <Text style={styles.replyBarPreview} numberOfLines={1}>
-                  {replyTarget.text}
+                  {editingTarget ? editingTarget.text : replyTarget?.text}
                 </Text>
               </View>
-              <Pressable onPress={() => setReplyTarget(null)} style={styles.replyClose}>
-                <X size={15} color={colors.textSecondary} />
+              <Pressable
+                onPress={() => {
+                  setReplyTarget(null);
+                  if (editingTarget) {
+                    setEditingTarget(null);
+                    setDraft('');
+                  }
+                }}
+                style={styles.replyClose}
+              >
+                <X size={16} color={colors.textSecondary} />
               </Pressable>
             </View>
           )}
@@ -836,9 +911,10 @@ export function ChatScreen({
                 <TextInput
                   value={draft}
                   onChangeText={handleDraftChange}
-                  placeholder="Message..."
+                  placeholder={editingTarget ? 'Edit message...' : 'Message...'}
                   placeholderTextColor={colors.textMuted}
                   multiline
+                  textAlignVertical="center"
                   style={styles.input}
                 />
                 {draft.trim() ? (
@@ -863,6 +939,51 @@ export function ChatScreen({
           </View>
         </>
       )}
+
+      {/* Long-press Message Action Sheet */}
+      <Modal
+        visible={Boolean(actionTarget)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setActionTarget(null)}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={() => setActionTarget(null)}>
+          <View style={styles.sheetCard}>
+            <Text style={styles.sheetPreview} numberOfLines={2}>
+              {actionTarget?.text}
+            </Text>
+            <View style={styles.sheetDivider} />
+            <Pressable
+              style={styles.sheetRow}
+              onPress={() => {
+                if (actionTarget) handleReply(actionTarget);
+                setActionTarget(null);
+              }}
+            >
+              <CornerUpLeft size={18} color={colors.textPrimary} />
+              <Text style={styles.sheetText}>Reply</Text>
+            </Pressable>
+            {actionTarget?.direction === 'sent' && !actionTarget.mediaId && (
+              <Pressable style={styles.sheetRow} onPress={handleActionEdit}>
+                <Pencil size={18} color={colors.textPrimary} />
+                <Text style={styles.sheetText}>Edit</Text>
+              </Pressable>
+            )}
+            <Pressable style={styles.sheetRow} onPress={handleActionStar}>
+              <Star
+                size={18}
+                color={actionTarget?.starred ? colors.warning : colors.textPrimary}
+                fill={actionTarget?.starred ? colors.warning : 'transparent'}
+              />
+              <Text style={styles.sheetText}>{actionTarget?.starred ? 'Unstar' : 'Star'}</Text>
+            </Pressable>
+            <Pressable style={styles.sheetRow} onPress={handleActionDelete}>
+              <Trash2 size={18} color={colors.danger} />
+              <Text style={[styles.sheetText, { color: colors.danger }]}>Delete</Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Modal>
 
       <MediaViewerModal media={viewerMedia} onClose={() => setViewerMedia(null)} />
 
@@ -938,9 +1059,9 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   hdrBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: radius.sm,
+    width: 38,
+    height: 38,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
@@ -948,9 +1069,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   avatar: {
-    width: 38,
-    height: 38,
-    borderRadius: radius.sm,
+    width: 40,
+    height: 40,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -982,9 +1103,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: radius.xs,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -995,19 +1116,23 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     letterSpacing: 0.4,
   },
-  filterBar: {
-    flexDirection: 'row',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
+  filterBarScroll: {
+    maxHeight: 48,
     backgroundColor: colors.bgSecondary,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
+  filterBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+  },
   filterChip: {
     paddingHorizontal: spacing.md,
-    paddingVertical: 5,
-    borderRadius: radius.xs,
+    paddingVertical: 6,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
@@ -1034,14 +1159,14 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.md,
+    borderRadius: radius.xl,
     padding: spacing.xxl,
     alignItems: 'center',
   },
   pairIcon: {
-    width: 50,
-    height: 50,
-    borderRadius: radius.sm,
+    width: 54,
+    height: 54,
+    borderRadius: radius.full,
     backgroundColor: colors.bgSecondary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -1050,7 +1175,7 @@ const styles = StyleSheet.create({
     marginBottom: spacing.md,
   },
   pairTitle: {
-    fontSize: 18,
+    fontSize: 19,
     fontWeight: '700',
     color: colors.textPrimary,
     letterSpacing: -0.3,
@@ -1068,7 +1193,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
     borderColor: colors.accent,
-    borderRadius: radius.sm,
+    borderRadius: radius.md,
     padding: spacing.md,
     alignItems: 'center',
     marginBottom: spacing.md,
@@ -1090,8 +1215,8 @@ const styles = StyleSheet.create({
   primaryBtn: {
     width: '100%',
     backgroundColor: colors.accent,
-    borderRadius: radius.sm,
-    paddingVertical: spacing.md,
+    borderRadius: radius.full,
+    paddingVertical: spacing.md + 1,
     alignItems: 'center',
   },
   primaryBtnText: {
@@ -1113,19 +1238,19 @@ const styles = StyleSheet.create({
   },
   codeInput: {
     flex: 1,
-    height: 42,
+    height: 44,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.md,
+    borderRadius: radius.full,
+    paddingHorizontal: spacing.lg,
     color: colors.textPrimary,
     fontSize: 13,
   },
   joinBtn: {
-    height: 42,
+    height: 44,
     paddingHorizontal: spacing.xl,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     backgroundColor: colors.cardElevated,
     borderWidth: 1,
     borderColor: colors.accent,
@@ -1151,7 +1276,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.md,
+    borderRadius: radius.lg,
     padding: spacing.xl,
     alignItems: 'center',
   },
@@ -1166,99 +1291,6 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginTop: spacing.xs,
     lineHeight: 18,
-  },
-  bubbleRow: {
-    flexDirection: 'row',
-    width: '100%',
-  },
-  rowEnd: {
-    justifyContent: 'flex-end',
-  },
-  rowStart: {
-    justifyContent: 'flex-start',
-  },
-  bubble: {
-    maxWidth: '80%',
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderWidth: 1,
-  },
-  mediaBubble: {
-    padding: 6,
-  },
-  bubbleSent: {
-    backgroundColor: colors.cardElevated,
-    borderColor: colors.borderStrong,
-  },
-  bubbleReceived: {
-    backgroundColor: colors.bgSecondary,
-    borderColor: colors.border,
-  },
-  mediaPreviewBox: {
-    borderRadius: radius.sm,
-    overflow: 'hidden',
-    backgroundColor: colors.bgPrimary,
-  },
-  photoThumb: {
-    width: 210,
-    height: 240,
-    borderRadius: radius.sm,
-  },
-  videoTile: {
-    width: 210,
-    height: 160,
-    backgroundColor: colors.card,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
-  },
-  playCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: radius.full,
-    backgroundColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  videoLabel: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  replyQuote: {
-    borderLeftWidth: 2,
-    borderLeftColor: colors.accent,
-    paddingLeft: spacing.sm,
-    marginBottom: 4,
-  },
-  replyQuoteText: {
-    fontSize: 11,
-    color: colors.textSecondary,
-  },
-  msgText: {
-    fontSize: 14.5,
-    color: colors.textPrimary,
-    lineHeight: 20,
-  },
-  msgFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: 4,
-    marginTop: 4,
-    paddingHorizontal: 2,
-  },
-  retryBtn: {
-    padding: 2,
-  },
-  msgTime: {
-    fontSize: 10,
-    color: colors.textSecondary,
-    fontVariant: ['tabular-nums'],
   },
   replyBar: {
     flexDirection: 'row',
@@ -1296,9 +1328,9 @@ const styles = StyleSheet.create({
     borderTopColor: colors.border,
   },
   composerIconBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.sm,
+    width: 42,
+    height: 42,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
@@ -1307,50 +1339,47 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    maxHeight: 110,
-    minHeight: 40,
+    maxHeight: 112,
+    minHeight: 42,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.md,
-    paddingTop: 9,
-    paddingBottom: 9,
+    borderRadius: radius.lg,
+    paddingHorizontal: spacing.lg,
+    paddingTop: 10,
+    paddingBottom: 10,
     color: colors.textPrimary,
-    fontSize: 14,
+    fontSize: 14.5,
   },
   sendBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.sm,
+    width: 42,
+    height: 42,
+    borderRadius: radius.full,
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  sendBtnDisabled: {
-    opacity: 0.35,
-  },
   cancelVoiceBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.sm,
+    width: 42,
+    height: 42,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
-    borderColor: 'rgba(220, 38, 38, 0.45)',
+    borderColor: 'rgba(239, 68, 68, 0.45)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   recordingBar: {
     flex: 1,
-    height: 40,
-    borderRadius: radius.sm,
+    height: 42,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.borderStrong,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    paddingHorizontal: spacing.md,
+    paddingHorizontal: spacing.lg,
   },
   recDot: {
     width: 8,
@@ -1364,6 +1393,44 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     fontVariant: ['tabular-nums'],
   },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: colors.overlay,
+    justifyContent: 'flex-end',
+    padding: spacing.lg,
+  },
+  sheetCard: {
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.xl,
+    padding: spacing.lg,
+    gap: spacing.xs,
+  },
+  sheetPreview: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    paddingHorizontal: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
+  sheetDivider: {
+    height: 1,
+    backgroundColor: colors.border,
+    marginBottom: spacing.xs,
+  },
+  sheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radius.sm,
+  },
+  sheetText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.textPrimary,
+  },
   modalBackdrop: {
     flex: 1,
     backgroundColor: colors.overlay,
@@ -1374,7 +1441,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.md,
+    borderRadius: radius.xl,
     padding: spacing.xl,
     gap: spacing.md,
   },
@@ -1399,12 +1466,12 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   modalInput: {
-    height: 44,
+    height: 46,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.md,
+    borderRadius: radius.full,
+    paddingHorizontal: spacing.lg,
     color: colors.textPrimary,
     fontSize: 13,
   },

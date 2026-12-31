@@ -136,12 +136,9 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     }
     try {
       setHealthStatus('Checking...');
-      relayClient.configure({
-        serverUrl: cleanUrl,
-        authToken: profile?.authToken ?? '',
-        deviceId: profile?.deviceId ?? '',
-      });
-      const res = await relayClient.checkHealth();
+      const resp = await fetch(`${cleanUrl}/api/health`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const res = (await resp.json()) as { ok?: boolean };
       setHealthStatus(res.ok ? 'Reachable' : 'Unexpected response');
     } catch (err) {
       setHealthStatus(err instanceof Error ? err.message : 'Unreachable');
@@ -149,7 +146,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   };
 
   const handleToggle = async <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    await Haptics.selectionAsync();
+    await Haptics.selectionAsync().catch(() => {});
     setSettings((prev) => ({ ...prev, [key]: value }));
     await saveSetting(key, value);
 
@@ -164,7 +161,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
 
   const handleCompactDb = async () => {
     await vacuumDatabase();
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     await load();
     Alert.alert('Done', 'Storage optimized.');
   };
@@ -305,7 +302,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
             <Server size={16} color={colors.textPrimary} />
             <Text style={styles.cardTitle}>CALL RELAY (4G / 5G)</Text>
           </View>
-          <Text style={styles.label}>TURN Username (optional — overrides server)</Text>
+          <Text style={styles.label}>TURN Username (optional — extra relay alongside server)</Text>
           <TextInput
             value={turnUsername}
             onChangeText={setTurnUsername}
@@ -483,9 +480,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.borderStrong,
     backgroundColor: colors.card,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: radius.xs,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.full,
   },
   dot: {
     width: 6,
@@ -529,7 +526,8 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   statBox: {
-    width: '48%',
+    flexBasis: '47%',
+    flexGrow: 1,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
     borderColor: colors.border,
@@ -554,12 +552,12 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
   },
   input: {
-    height: 42,
+    height: 44,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.md,
+    borderRadius: radius.full,
+    paddingHorizontal: spacing.lg,
     color: colors.textPrimary,
     fontSize: 13,
   },
@@ -591,7 +589,7 @@ const styles = StyleSheet.create({
   },
   primaryBtn: {
     backgroundColor: colors.accent,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     paddingVertical: spacing.md,
     alignItems: 'center',
   },
@@ -605,7 +603,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     paddingVertical: spacing.md,
     alignItems: 'center',
   },
@@ -619,8 +617,8 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
-    borderColor: 'rgba(220, 38, 38, 0.45)',
-    borderRadius: radius.sm,
+    borderColor: 'rgba(239, 68, 68, 0.45)',
+    borderRadius: radius.full,
     paddingVertical: spacing.md,
     alignItems: 'center',
   },

@@ -1,24 +1,24 @@
 /**
- * Pure OLED Black & White Sharp Design System for Cove React Native.
- * Zero blue, zero gradients, architectural hairline borders, crisp corners.
+ * Sleek Curved Pure-OLED Black & White Design System for Cove React Native.
+ * Zero blue, zero gradients, smooth modern radii, subtle hairline borders.
  */
 export const colors = {
   bgPrimary: '#000000',
-  bgSecondary: '#080808',
-  card: '#111111',
-  cardElevated: '#1A1A1A',
+  bgSecondary: '#0A0A0A',
+  card: '#141414',
+  cardElevated: '#1F1F1F',
   accent: '#FFFFFF',
   accentText: '#000000',
   textPrimary: '#FFFFFF',
-  textSecondary: '#8C8C8C',
-  textMuted: '#5C5C5C',
-  border: '#242424',
-  borderStrong: '#3A3A3A',
-  danger: '#DC2626',
+  textSecondary: '#949494',
+  textMuted: '#636363',
+  border: '#262626',
+  borderStrong: '#3D3D3D',
+  danger: '#EF4444',
   success: '#22C55E',
   warning: '#EAB308',
-  overlay: 'rgba(0, 0, 0, 0.82)',
-  glass: 'rgba(8, 8, 8, 0.90)',
+  overlay: 'rgba(0, 0, 0, 0.84)',
+  glass: 'rgba(12, 12, 12, 0.88)',
 } as const;
 
 export const spacing = {
@@ -31,15 +31,14 @@ export const spacing = {
 } as const;
 
 /**
- * Intentionally sharp architectural corner radii.
- * Reserve `full` strictly for circular camera shutter and status dots.
+ * Smooth, cohesive curved corners inspired by modern OLED messengers.
  */
 export const radius = {
   none: 0,
-  xs: 2,
-  sm: 4,
-  md: 6,
-  lg: 8,
-  xl: 10,
+  xs: 6,
+  sm: 12,
+  md: 18,
+  lg: 22,
+  xl: 28,
   full: 999,
 } as const;

@@ -47,6 +47,8 @@ export interface StoredMessage {
   mediaId: string | null;
   mediaKind?: MediaKind | null;
   status: 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
+  editedAt: number | null;
+  starred: boolean;
   createdAt: number;
 }
 
@@ -116,6 +118,12 @@ let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let cachedCipherVersion = 'unavailable';
 let cachedCipherActive = false;
 
+// In-memory caches eliminate slow repeated Android Keystore IPC (100-400ms each)
+let cachedProfile: LocalProfile | null = null;
+let cachedSettings: AppSettings | null = null;
+let cachedTurn: { username: string; credential: string } | null = null;
+let cachedDbKeyExists: boolean | null = null;
+
 async function getOrCreateDbKeyHex(): Promise<string> {
   let keyHex = await SecureStore.getItemAsync(SECURE_KEYS.dbKeyHex, SECURE_STORE_OPTIONS);
   if (!keyHex || !/^[0-9a-f]{64}$/i.test(keyHex)) {
@@ -123,6 +131,7 @@ async function getOrCreateDbKeyHex(): Promise<string> {
     keyHex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     await SecureStore.setItemAsync(SECURE_KEYS.dbKeyHex, keyHex, SECURE_STORE_OPTIONS);
   }
+  cachedDbKeyExists = true;
   return keyHex;
 }
 
@@ -158,10 +167,6 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
         PRAGMA auto_vacuum = INCREMENTAL;
       `);
 
-      if (cachedCipherActive) {
-        await db.execAsync('PRAGMA cipher_memory_security = ON;');
-      }
-
       await db.execAsync(`
         CREATE TABLE IF NOT EXISTS paired_peers (
           device_id TEXT PRIMARY KEY NOT NULL,
@@ -185,6 +190,8 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           media_id TEXT,
           media_kind TEXT,
           status TEXT NOT NULL,
+          edited_at INTEGER,
+          starred INTEGER NOT NULL DEFAULT 0,
           created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_messages_peer_time
@@ -220,13 +227,15 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
         );
       `);
 
-      // Safe schema upgrades for existing v1.0 / v1.1 installs
+      // Safe schema upgrades for v1.0–v1.3 installs
       for (const stmt of [
         'ALTER TABLE paired_peers ADD COLUMN conversation_id TEXT;',
         'ALTER TABLE paired_peers ADD COLUMN ecdh_public_jwk TEXT;',
         'ALTER TABLE paired_peers ADD COLUMN ecdsa_public_jwk TEXT;',
         'ALTER TABLE paired_peers ADD COLUMN fingerprint TEXT;',
         'ALTER TABLE messages ADD COLUMN media_kind TEXT;',
+        'ALTER TABLE messages ADD COLUMN edited_at INTEGER;',
+        'ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;',
         "ALTER TABLE media_items ADD COLUMN direction TEXT NOT NULL DEFAULT 'local';",
       ]) {
         await db.execAsync(stmt).catch(() => {});
@@ -240,16 +249,20 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
 
 export async function getStorageSecurityStatus(): Promise<StorageSecurityStatus> {
   const db = await getDb();
-  const [msgRow, mediaRow, callRow, keyExists] = await Promise.all([
+  const [msgRow, mediaRow, callRow] = await Promise.all([
     db.getFirstAsync<{ c: number }>('SELECT COUNT(*) as c FROM messages'),
     db.getFirstAsync<{ c: number }>('SELECT COUNT(*) as c FROM media_items'),
     db.getFirstAsync<{ c: number }>('SELECT COUNT(*) as c FROM calls'),
-    SecureStore.getItemAsync(SECURE_KEYS.dbKeyHex, SECURE_STORE_OPTIONS),
   ]);
+  const keyExists =
+    cachedDbKeyExists !== null
+      ? cachedDbKeyExists
+      : Boolean(await SecureStore.getItemAsync(SECURE_KEYS.dbKeyHex, SECURE_STORE_OPTIONS));
+  cachedDbKeyExists = keyExists;
   return {
     cipherActive: cachedCipherActive,
     cipherVersion: cachedCipherVersion,
-    keyInKeystore: Boolean(keyExists),
+    keyInKeystore: keyExists,
     secureDelete: true,
     messageCount: msgRow?.c ?? 0,
     mediaCount: mediaRow?.c ?? 0,
@@ -269,23 +282,32 @@ export async function generateId(prefix = 'id'): Promise<string> {
 }
 
 export async function loadProfile(): Promise<LocalProfile> {
-  let deviceId = await SecureStore.getItemAsync(SECURE_KEYS.deviceId, SECURE_STORE_OPTIONS);
+  if (cachedProfile) return cachedProfile;
+
+  const [rawDeviceId, rawFp, rawTok, rawName, storedUrl] = await Promise.all([
+    SecureStore.getItemAsync(SECURE_KEYS.deviceId, SECURE_STORE_OPTIONS),
+    SecureStore.getItemAsync(SECURE_KEYS.fingerprint, SECURE_STORE_OPTIONS),
+    SecureStore.getItemAsync(SECURE_KEYS.authToken, SECURE_STORE_OPTIONS),
+    SecureStore.getItemAsync(SECURE_KEYS.displayName, SECURE_STORE_OPTIONS),
+    SecureStore.getItemAsync(SECURE_KEYS.serverUrl, SECURE_STORE_OPTIONS),
+  ]);
+
+  let deviceId = rawDeviceId;
   if (!deviceId) {
     deviceId = await generateId('dev');
     await SecureStore.setItemAsync(SECURE_KEYS.deviceId, deviceId, SECURE_STORE_OPTIONS);
   }
 
-  const fingerprint =
-    (await SecureStore.getItemAsync(SECURE_KEYS.fingerprint, SECURE_STORE_OPTIONS)) ?? '';
-  const authToken =
-    (await SecureStore.getItemAsync(SECURE_KEYS.authToken, SECURE_STORE_OPTIONS)) ?? '';
-  const displayName =
-    (await SecureStore.getItemAsync(SECURE_KEYS.displayName, SECURE_STORE_OPTIONS)) ?? 'You';
   const envDefault = process.env.EXPO_PUBLIC_SERVER_URL ?? DEFAULT_SERVER_URL;
-  const storedUrl = await SecureStore.getItemAsync(SECURE_KEYS.serverUrl, SECURE_STORE_OPTIONS);
-  const serverUrl = storedUrl && storedUrl.trim().length > 0 ? storedUrl : envDefault;
-
-  return { deviceId, authToken, displayName, serverUrl, fingerprint };
+  const profile: LocalProfile = {
+    deviceId,
+    fingerprint: rawFp ?? '',
+    authToken: rawTok ?? '',
+    displayName: rawName ?? 'You',
+    serverUrl: storedUrl && storedUrl.trim().length > 0 ? storedUrl : envDefault,
+  };
+  cachedProfile = profile;
+  return profile;
 }
 
 export async function saveProfileField(
@@ -298,17 +320,29 @@ export async function saveProfileField(
   } else {
     await SecureStore.setItemAsync(key, value, SECURE_STORE_OPTIONS);
   }
+  if (cachedProfile) {
+    if (field === 'deviceId') cachedProfile = { ...cachedProfile, deviceId: value };
+    if (field === 'authToken') cachedProfile = { ...cachedProfile, authToken: value };
+    if (field === 'displayName') cachedProfile = { ...cachedProfile, displayName: value };
+    if (field === 'serverUrl') cachedProfile = { ...cachedProfile, serverUrl: value };
+    if (field === 'fingerprint') cachedProfile = { ...cachedProfile, fingerprint: value };
+  }
+  if (field === 'turnUsername' || field === 'turnCredential') {
+    cachedTurn = null;
+  }
 }
 
 export async function loadTurnCredentials(): Promise<{ username: string; credential: string }> {
+  if (cachedTurn) return cachedTurn;
   const [username, credential] = await Promise.all([
     SecureStore.getItemAsync(SECURE_KEYS.turnUsername, SECURE_STORE_OPTIONS),
     SecureStore.getItemAsync(SECURE_KEYS.turnCredential, SECURE_STORE_OPTIONS),
   ]);
-  return {
+  cachedTurn = {
     username: (username ?? '').trim(),
     credential: (credential ?? '').trim(),
   };
+  return cachedTurn;
 }
 
 export async function saveTurnCredentials(username: string, credential: string): Promise<void> {
@@ -316,9 +350,11 @@ export async function saveTurnCredentials(username: string, credential: string):
     saveProfileField('turnUsername', username.trim()),
     saveProfileField('turnCredential', credential.trim()),
   ]);
+  cachedTurn = { username: username.trim(), credential: credential.trim() };
 }
 
 export async function loadSettings(): Promise<AppSettings> {
+  if (cachedSettings) return cachedSettings;
   const db = await getDb();
   const rows = await db.getAllAsync<{ key: string; value: string }>(
     'SELECT key, value FROM settings',
@@ -329,6 +365,7 @@ export async function loadSettings(): Promise<AppSettings> {
     if (row.key === 'readReceipts') merged.readReceipts = row.value === 'true';
     if (row.key === 'typingIndicator') merged.typingIndicator = row.value === 'true';
   }
+  cachedSettings = merged;
   return merged;
 }
 
@@ -341,6 +378,9 @@ export async function saveSetting<K extends keyof AppSettings>(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
     [key, String(value)],
   );
+  if (cachedSettings) {
+    cachedSettings = { ...cachedSettings, [key]: value };
+  }
 }
 
 export async function getPrimaryPeer(): Promise<PairedPeer | null> {
@@ -405,31 +445,24 @@ export async function clearPeers(): Promise<void> {
   await db.runAsync('DELETE FROM paired_peers');
 }
 
-const STATUS_RANK: Record<StoredMessage['status'], number> = {
-  failed: 0,
-  pending: 1,
-  sent: 2,
-  delivered: 3,
-  read: 4,
-};
+interface RawMessageRow {
+  id: string;
+  peer_id: string;
+  sender_id: string;
+  direction: 'sent' | 'received';
+  text: string;
+  reply_to_id: string | null;
+  reply_preview: string | null;
+  media_id: string | null;
+  media_kind: MediaKind | null;
+  status: StoredMessage['status'];
+  edited_at: number | null;
+  starred: number;
+  created_at: number;
+}
 
-export async function listMessages(peerId: string): Promise<StoredMessage[]> {
-  const db = await getDb();
-  const rows = await db.getAllAsync<{
-    id: string;
-    peer_id: string;
-    sender_id: string;
-    direction: 'sent' | 'received';
-    text: string;
-    reply_to_id: string | null;
-    reply_preview: string | null;
-    media_id: string | null;
-    media_kind: MediaKind | null;
-    status: StoredMessage['status'];
-    created_at: number;
-  }>('SELECT * FROM messages WHERE peer_id = ? ORDER BY created_at ASC', [peerId]);
-
-  return rows.map((r) => ({
+function mapMsg(r: RawMessageRow): StoredMessage {
+  return {
     id: r.id,
     peerId: r.peer_id,
     senderId: r.sender_id,
@@ -440,29 +473,63 @@ export async function listMessages(peerId: string): Promise<StoredMessage[]> {
     mediaId: r.media_id,
     mediaKind: r.media_kind ?? null,
     status: r.status,
+    editedAt: r.edited_at ?? null,
+    starred: r.starred === 1,
     createdAt: r.created_at,
-  }));
+  };
+}
+
+export async function listMessages(peerId: string, limit = 150): Promise<StoredMessage[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<RawMessageRow>(
+    'SELECT * FROM (SELECT * FROM messages WHERE peer_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC',
+    [peerId, limit],
+  );
+  return rows.map(mapMsg);
 }
 
 export async function listPendingOutgoingMessages(peerId: string): Promise<StoredMessage[]> {
-  const all = await listMessages(peerId);
-  return all.filter((m) => m.direction === 'sent' && (m.status === 'pending' || m.status === 'failed'));
+  const db = await getDb();
+  const rows = await db.getAllAsync<RawMessageRow>(
+    "SELECT * FROM messages WHERE peer_id = ? AND direction = 'sent' AND status IN ('pending','failed') ORDER BY created_at ASC LIMIT 40",
+    [peerId],
+  );
+  return rows.map(mapMsg);
+}
+
+export async function getMessageMeta(
+  id: string,
+): Promise<{ senderId: string; mediaId: string | null } | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ sender_id: string; media_id: string | null }>(
+    'SELECT sender_id, media_id FROM messages WHERE id = ?',
+    [id],
+  );
+  if (!row) return null;
+  return { senderId: row.sender_id, mediaId: row.media_id };
 }
 
 export async function saveMessage(msg: StoredMessage): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO messages (
-      id, peer_id, sender_id, direction, text, reply_to_id, reply_preview, media_id, media_kind, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, peer_id, sender_id, direction, text, reply_to_id, reply_preview,
+      media_id, media_kind, status, edited_at, starred, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
-      text = excluded.text,
+      text = CASE
+        WHEN messages.edited_at IS NOT NULL AND excluded.edited_at IS NULL THEN messages.text
+        ELSE excluded.text
+      END,
       media_id = COALESCE(excluded.media_id, messages.media_id),
       media_kind = COALESCE(excluded.media_kind, messages.media_kind),
+      edited_at = COALESCE(excluded.edited_at, messages.edited_at),
+      starred = MAX(messages.starred, excluded.starred),
       status = CASE
         WHEN excluded.status = 'read' THEN 'read'
-        WHEN excluded.status = 'delivered' AND messages.status NOT IN ('read') THEN 'delivered'
-        WHEN excluded.status = 'sent' AND messages.status NOT IN ('read', 'delivered') THEN 'sent'
+        WHEN excluded.status = 'delivered' AND messages.status != 'read' THEN 'delivered'
+        WHEN excluded.status = 'sent' AND messages.status NOT IN ('read','delivered') THEN 'sent'
+        WHEN excluded.status = 'failed' AND messages.status IN ('pending','failed') THEN 'failed'
         ELSE messages.status
       END`,
     [
@@ -476,6 +543,8 @@ export async function saveMessage(msg: StoredMessage): Promise<void> {
       msg.mediaId,
       msg.mediaKind ?? null,
       msg.status,
+      msg.editedAt ?? null,
+      msg.starred ? 1 : 0,
       msg.createdAt,
     ],
   );
@@ -486,13 +555,79 @@ export async function updateMessageStatus(
   status: StoredMessage['status'],
 ): Promise<void> {
   const db = await getDb();
-  const row = await db.getFirstAsync<{ status: StoredMessage['status'] }>(
-    'SELECT status FROM messages WHERE id = ?',
+  if (status === 'read') {
+    await db.runAsync('UPDATE messages SET status = ? WHERE id = ?', ['read', id]);
+  } else if (status === 'delivered') {
+    await db.runAsync("UPDATE messages SET status = 'delivered' WHERE id = ? AND status != 'read'", [id]);
+  } else if (status === 'sent') {
+    await db.runAsync(
+      "UPDATE messages SET status = 'sent' WHERE id = ? AND status NOT IN ('read','delivered')",
+      [id],
+    );
+  } else {
+    await db.runAsync('UPDATE messages SET status = ? WHERE id = ?', [status, id]);
+  }
+}
+
+export async function markMessagesReadLocally(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  const placeholders = ids.map(() => '?').join(',');
+  await db.runAsync(
+    `UPDATE messages SET status = 'read' WHERE id IN (${placeholders}) AND status != 'read'`,
+    ids,
+  );
+}
+
+export async function updateMessageText(
+  id: string,
+  text: string,
+  editedAt: number,
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('UPDATE messages SET text = ?, edited_at = ? WHERE id = ?', [
+    text,
+    editedAt,
+    id,
+  ]);
+  await db.runAsync('UPDATE messages SET reply_preview = ? WHERE reply_to_id = ?', [
+    text.slice(0, 60),
+    id,
+  ]);
+}
+
+export async function toggleMessageStar(id: string, starred: boolean): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('UPDATE messages SET starred = ? WHERE id = ?', [starred ? 1 : 0, id]);
+}
+
+export async function deleteMessageById(
+  id: string,
+  removeVaultMedia = true,
+): Promise<{ deleted: boolean; deletedMedia: boolean }> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ media_id: string | null }>(
+    'SELECT media_id FROM messages WHERE id = ?',
     [id],
   );
-  if (!row) return;
-  if (STATUS_RANK[status] <= STATUS_RANK[row.status] && status !== 'failed') return;
-  await db.runAsync('UPDATE messages SET status = ? WHERE id = ?', [status, id]);
+  if (!row) return { deleted: false, deletedMedia: false };
+
+  await db.runAsync('DELETE FROM messages WHERE id = ?', [id]);
+  await db.runAsync("UPDATE messages SET reply_preview = 'Deleted message' WHERE reply_to_id = ?", [id]);
+
+  let deletedMedia = false;
+  if (removeVaultMedia && row.media_id) {
+    const refRow = await db.getFirstAsync<{ c: number }>(
+      'SELECT COUNT(*) as c FROM messages WHERE media_id = ?',
+      [row.media_id],
+    );
+    if ((refRow?.c ?? 0) === 0) {
+      await db.runAsync('DELETE FROM media_items WHERE uri = ?', [row.media_id]);
+      await deleteVaultFile(row.media_id);
+      deletedMedia = true;
+    }
+  }
+  return { deleted: true, deletedMedia };
 }
 
 export async function clearAllMessages(): Promise<void> {

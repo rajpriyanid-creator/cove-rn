@@ -98,6 +98,7 @@ export class CoveRelayClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimeout: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private manuallyClosed = false;
   private authBlocked = false;
@@ -355,9 +356,24 @@ export class CoveRelayClient {
             this.clearPing();
             this.pingTimer = setInterval(() => {
               if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'ping' }));
+                try {
+                  ws.send(JSON.stringify({ type: 'ping' }));
+                  if (this.pongTimeout) clearTimeout(this.pongTimeout);
+                  this.pongTimeout = setTimeout(() => {
+                    if (this.ws === ws) {
+                      try {
+                        ws.close();
+                      } catch {}
+                    }
+                  }, 12000);
+                } catch {}
               }
             }, 25000);
+          } else if (msg.type === 'pong') {
+            if (this.pongTimeout) {
+              clearTimeout(this.pongTimeout);
+              this.pongTimeout = null;
+            }
           } else if (msg.type === 'auth:error') {
             this.authBlocked = true;
             this.emitState('disconnected');
@@ -482,10 +498,36 @@ export class CoveRelayClient {
     }, delay);
   }
 
+  forceReconnect(): void {
+    if (!this.serverUrl || !this.authToken || !this.deviceId || this.authBlocked) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'ping' }));
+        if (this.pongTimeout) clearTimeout(this.pongTimeout);
+        this.pongTimeout = setTimeout(() => {
+          if (this.ws) {
+            try {
+              this.ws.close();
+            } catch {}
+          }
+        }, 6000);
+      } catch {
+        this.connect();
+      }
+      return;
+    }
+    this.reconnectAttempt = 0;
+    this.connect();
+  }
+
   private clearPing(): void {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pongTimeout) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = null;
     }
   }
 

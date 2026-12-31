@@ -313,7 +313,7 @@ class CoveWebRtcManager {
         relayClient.sendCallSignal(fromDeviceId, { type: 'call:busy', callId: signal.callId });
         return;
       }
-      ++this.generation;
+      const incomingGen = ++this.generation;
       this.clearAllTimers();
       this.pendingOffer = signal.sdp;
       this.pendingCandidates = [];
@@ -331,6 +331,11 @@ class CoveWebRtcManager {
         statusNote: null,
         error: null,
       });
+      this.ringTimeout = setTimeout(() => {
+        if (!this.isStale(incomingGen, signal.callId) && this.snapshot.phase === 'ringing') {
+          this.finishCall('missed', 'Missed call');
+        }
+      }, 45000);
       relayClient.sendCallSignal(fromDeviceId, { type: 'call:ringing', callId: signal.callId });
       return;
     }

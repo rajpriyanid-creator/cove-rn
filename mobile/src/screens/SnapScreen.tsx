@@ -56,6 +56,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
   const isFocused = useIsFocused();
   const cameraRef = useRef<CameraView | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const busyRef = useRef(false);
   const [camPerm, requestCamPerm] = useCameraPermissions();
   const [micPerm, requestMicPerm] = useMicrophonePermissions();
   const [facing, setFacing] = useState<CameraType>('back');
@@ -150,7 +151,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
 
     try {
       setIsRecording(true);
-      const video = await cameraRef.current.recordAsync({ maxDuration: 45 });
+      const video = await cameraRef.current.recordAsync({ maxDuration: 30 });
       setIsRecording(false);
       if (video?.uri) setCaptured({ uri: video.uri, kind: 'video' });
     } catch (err) {
@@ -181,19 +182,31 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
   };
 
   const handleSave = async () => {
-    const res = await persistCapture(true, 'local');
-    if (!res) return;
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    setCaptured(null);
-    onSavedToVault?.();
-    Alert.alert('Saved', 'Added to your Vault.');
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try {
+      const res = await persistCapture(true, 'local');
+      if (!res) return;
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      setCaptured(null);
+      onSavedToVault?.();
+      Alert.alert('Saved', 'Added to your Vault.');
+    } finally {
+      busyRef.current = false;
+    }
   };
 
   const handleSend = async () => {
-    const res = await persistCapture(false, 'sent');
-    if (!res) return;
-    setCaptured(null);
-    onSendToChat?.(res.uri, res.kind);
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try {
+      const res = await persistCapture(false, 'sent');
+      if (!res) return;
+      setCaptured(null);
+      onSendToChat?.(res.uri, res.kind);
+    } finally {
+      busyRef.current = false;
+    }
   };
 
   if (captured) {
@@ -362,7 +375,7 @@ const styles = StyleSheet.create({
   },
   primaryBtn: {
     backgroundColor: colors.accent,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     paddingHorizontal: spacing.xl,
     paddingVertical: spacing.md,
   },
@@ -387,7 +400,7 @@ const styles = StyleSheet.create({
     borderColor: colors.borderStrong,
     paddingHorizontal: spacing.md,
     paddingVertical: 6,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
   },
   badgeRec: {
     borderColor: colors.danger,
@@ -410,9 +423,9 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   roundBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.sm,
+    width: 42,
+    height: 42,
+    borderRadius: radius.full,
     backgroundColor: colors.glass,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -439,14 +452,14 @@ const styles = StyleSheet.create({
     backgroundColor: colors.glass,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     padding: 3,
     gap: 2,
   },
   modeBtn: {
     paddingHorizontal: spacing.lg,
-    paddingVertical: 6,
-    borderRadius: radius.xs,
+    paddingVertical: 7,
+    borderRadius: radius.full,
   },
   modeBtnActive: {
     backgroundColor: colors.accent,
@@ -509,7 +522,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     paddingVertical: spacing.md,
   },
   primaryAction: {
@@ -519,7 +532,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     backgroundColor: colors.accent,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     paddingVertical: spacing.md,
   },
   secondaryLabel: {

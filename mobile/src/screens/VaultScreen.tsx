@@ -24,6 +24,7 @@ import {
   Plus,
   Search,
   Trash2,
+  X,
 } from 'lucide-react-native';
 import { MediaViewerModal } from '../components/MediaViewerModal';
 import { persistMediaToVault } from '../core/media';
@@ -123,82 +124,90 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
   }, [items, query, activeFilters]);
 
   const addFromGallery = async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Permission needed', 'Allow gallery access to import media into your Vault.');
-      return;
-    }
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images', 'videos'],
-      allowsMultipleSelection: true,
-      quality: 0.85,
-    });
-    if (res.canceled) return;
-
-    for (const asset of res.assets) {
-      const id = await generateId('media');
-      const kind = asset.type === 'video' ? 'video' : 'photo';
-      const mimeType = asset.mimeType || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
-      const persisted = await persistMediaToVault(asset.uri, id, kind, mimeType);
-      await saveMediaItem({
-        id,
-        kind,
-        uri: persisted.uri,
-        title: asset.fileName || `${kind === 'video' ? 'Video' : 'Photo'} ${new Date().toLocaleDateString()}`,
-        mimeType,
-        sizeBytes: persisted.sizeBytes || asset.fileSize || 0,
-        saved: true,
-        favourite: false,
-        source: 'imported',
-        direction: 'local',
-        createdAt: Date.now(),
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Permission needed', 'Allow gallery access to import media into your Vault.');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images', 'videos'],
+        allowsMultipleSelection: true,
+        quality: 0.85,
       });
+      if (res.canceled) return;
+
+      for (const asset of res.assets) {
+        const id = await generateId('media');
+        const kind = asset.type === 'video' ? 'video' : 'photo';
+        const mimeType = asset.mimeType || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
+        const persisted = await persistMediaToVault(asset.uri, id, kind, mimeType);
+        await saveMediaItem({
+          id,
+          kind,
+          uri: persisted.uri,
+          title: asset.fileName || `${kind === 'video' ? 'Video' : 'Photo'} ${new Date().toLocaleDateString()}`,
+          mimeType,
+          sizeBytes: persisted.sizeBytes || asset.fileSize || 0,
+          saved: true,
+          favourite: false,
+          source: 'imported',
+          direction: 'local',
+          createdAt: Date.now(),
+        });
+      }
+      await loadVault();
+    } catch (err) {
+      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import selected media.');
     }
-    await loadVault();
   };
 
   const importFile = async () => {
-    const res = await DocumentPicker.getDocumentAsync({
-      type: ['image/*', 'video/*', 'audio/*'],
-      multiple: true,
-      copyToCacheDirectory: true,
-    });
-    if (res.canceled) return;
-
-    for (const file of res.assets) {
-      const id = await generateId('media');
-      const mime = file.mimeType || '';
-      const kind = mime.startsWith('video')
-        ? 'video'
-        : mime.startsWith('audio')
-          ? 'audio'
-          : 'photo';
-      const persisted = await persistMediaToVault(file.uri, id, kind, mime);
-      await saveMediaItem({
-        id,
-        kind,
-        uri: persisted.uri,
-        title: file.name,
-        mimeType: mime || 'application/octet-stream',
-        sizeBytes: persisted.sizeBytes || file.size || 0,
-        saved: true,
-        favourite: false,
-        source: 'imported',
-        direction: 'local',
-        createdAt: Date.now(),
+    try {
+      const res = await DocumentPicker.getDocumentAsync({
+        type: ['image/*', 'video/*', 'audio/*'],
+        multiple: true,
+        copyToCacheDirectory: true,
       });
+      if (res.canceled) return;
+
+      for (const file of res.assets) {
+        const id = await generateId('media');
+        const mime = file.mimeType || '';
+        const kind = mime.startsWith('video')
+          ? 'video'
+          : mime.startsWith('audio')
+            ? 'audio'
+            : 'photo';
+        const persisted = await persistMediaToVault(file.uri, id, kind, mime);
+        await saveMediaItem({
+          id,
+          kind,
+          uri: persisted.uri,
+          title: file.name,
+          mimeType: mime || 'application/octet-stream',
+          sizeBytes: persisted.sizeBytes || file.size || 0,
+          saved: true,
+          favourite: false,
+          source: 'imported',
+          direction: 'local',
+          createdAt: Date.now(),
+        });
+      }
+      await loadVault();
+    } catch (err) {
+      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import selected file.');
     }
-    await loadVault();
   };
 
-  const handleToggleFlag = useCallback(
-    async (item: StoredMediaItem, flag: 'saved' | 'favourite') => {
-      await Haptics.selectionAsync().catch(() => {});
-      await toggleMediaFlag(item.id, flag, !item[flag]);
-      await loadVault();
-    },
-    [loadVault],
-  );
+  // Optimistic in-memory update avoids reloading entire Vault table on every tap
+  const handleToggleFlag = useCallback(async (item: StoredMediaItem, flag: 'saved' | 'favourite') => {
+    const nextVal = !item[flag];
+    await Haptics.selectionAsync().catch(() => {});
+    setItems((prev) => prev.map((x) => (x.id === item.id ? { ...x, [flag]: nextVal } : x)));
+    setSelected((prev) => (prev && prev.id === item.id ? { ...prev, [flag]: nextVal } : prev));
+    await toggleMediaFlag(item.id, flag, nextVal);
+  }, []);
 
   const handleDelete = useCallback(
     (item: StoredMediaItem) => {
@@ -223,7 +232,7 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
       <View style={styles.card}>
         <Pressable onPress={() => setSelected(item)} style={styles.thumbWrap}>
           {item.kind === 'photo' ? (
-            <Image source={{ uri: item.uri }} style={styles.thumb} resizeMode="cover" />
+            <Image source={{ uri: item.uri }} style={styles.thumb} resizeMode="cover" fadeDuration={0} />
           ) : (
             <View style={styles.mediaIconFill}>
               {item.kind === 'video' ? (
@@ -322,6 +331,11 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
           placeholderTextColor={colors.textMuted}
           style={styles.searchInput}
         />
+        {query.length > 0 && (
+          <Pressable onPress={() => setQuery('')} hitSlop={8} accessibilityLabel="Clear search">
+            <X size={15} color={colors.textSecondary} />
+          </Pressable>
+        )}
       </View>
 
       <ScrollView
@@ -429,7 +443,7 @@ const styles = StyleSheet.create({
   headerBtn: {
     width: 38,
     height: 38,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
@@ -449,8 +463,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.md,
+    borderRadius: radius.full,
+    paddingHorizontal: spacing.lg,
   },
   searchInput: {
     flex: 1,
@@ -470,7 +484,7 @@ const styles = StyleSheet.create({
   chip: {
     paddingHorizontal: spacing.md,
     paddingVertical: 6,
-    borderRadius: radius.xs,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
@@ -496,8 +510,8 @@ const styles = StyleSheet.create({
     gap: spacing.md,
   },
   card: {
-    flex: 1,
-    maxWidth: '48.5%',
+    flexBasis: '47.5%',
+    flexGrow: 0,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
@@ -534,11 +548,11 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 6,
     left: 6,
-    backgroundColor: 'rgba(0,0,0,0.72)',
+    backgroundColor: colors.overlay,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    borderRadius: radius.xs,
-    paddingHorizontal: 5,
+    borderRadius: radius.full,
+    paddingHorizontal: 7,
     paddingVertical: 2,
   },
   dirBadgeText: {

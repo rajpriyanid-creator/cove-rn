@@ -1,13 +1,15 @@
 /**
- * Coordinates automatic E2EE device registration (including Render restart recovery),
- * encrypted media upload/download, message send/receive, offline queue flush, and receipts.
+ * Coordinates automatic E2EE registration, deduplicated in-flight send/receive,
+ * encrypted media blobs, synced edit/delete, read receipts, and offline queue flush.
  */
 import {
   computePairSafetyCode,
   decryptAndVerifyEnvelope,
+  DeletePayload,
   derivePairSharedKey,
   deterministicConversationId,
   EcPublicJwk,
+  EditPayload,
   encryptAndSignEnvelope,
   EncryptedEnvelope,
   EncryptedMediaRef,
@@ -18,27 +20,35 @@ import {
 import { downloadAndDecryptMedia, uploadEncryptedMedia } from './media';
 import { normalizeServerUrl, PeerResponse, relayClient } from './relay';
 import {
+  deleteMessageById,
   generateId,
+  getMessageMeta,
   getPrimaryPeer,
   listPendingOutgoingMessages,
   loadProfile,
   LocalProfile,
+  markMessagesReadLocally,
   PairedPeer,
   saveMediaItem,
   saveMessage,
   saveProfileField,
   StoredMessage,
   updateMessageStatus,
+  updateMessageText,
   upsertPeer,
 } from './storage';
 
 let registrationPromise: Promise<LocalProfile> | null = null;
 let reauthInFlight = false;
+const inFlightOutgoing = new Set<string>();
+const inFlightIncoming = new Set<string>();
 
-/**
- * Ensures device identity keys exist, auto-registers on the relay (clearing stale
- * tokens if the server URL changed or `forceRegister` is requested), and connects WS.
- */
+export interface IncomingProcessResult {
+  chatChanged: boolean;
+  vaultChanged: boolean;
+  msg?: StoredMessage;
+}
+
 export async function ensureRelaySession(
   serverUrlOverride?: string,
   forceRegister = false,
@@ -100,16 +110,13 @@ export async function ensureRelaySession(
   return registrationPromise;
 }
 
-/**
- * Called automatically when the relay rejects a stale bearer token (e.g. after a restart).
- */
 export async function recoverFromAuthError(): Promise<void> {
   if (reauthInFlight) return;
   reauthInFlight = true;
   try {
     await ensureRelaySession(undefined, true);
   } catch {
-    // Will retry naturally on next user action / foreground
+    // Will retry naturally on resume / next action
   } finally {
     reauthInFlight = false;
   }
@@ -161,54 +168,109 @@ export async function sendEncryptedMessage(
   type: MessagePayload['type'] = 'text',
   mediaKind?: 'photo' | 'video' | 'audio',
 ): Promise<'sent' | 'pending'> {
+  if (inFlightOutgoing.has(msg.id)) return 'pending';
   const profile = await loadProfile();
   const keys = parsePeerKeys(peer);
-  if (!keys || !relayClient.isRegistered) {
-    return 'pending';
-  }
+  if (!keys || !relayClient.isRegistered) return 'pending';
 
-  let mediaRef: EncryptedMediaRef | undefined;
-  if (msg.mediaId && mediaKind) {
-    const mimeType =
-      mediaKind === 'video' ? 'video/mp4' : mediaKind === 'audio' ? 'audio/m4a' : 'image/jpeg';
-    mediaRef = await uploadEncryptedMedia({
-      blobId: await generateId('blob'),
-      localUri: msg.mediaId,
-      recipientDeviceId: peer.deviceId,
+  inFlightOutgoing.add(msg.id);
+  try {
+    let mediaRef: EncryptedMediaRef | undefined;
+    if (msg.mediaId && mediaKind) {
+      const mimeType =
+        mediaKind === 'video' ? 'video/mp4' : mediaKind === 'audio' ? 'audio/m4a' : 'image/jpeg';
+      mediaRef = await uploadEncryptedMedia({
+        blobId: await generateId('blob'),
+        localUri: msg.mediaId,
+        recipientDeviceId: peer.deviceId,
+        mediaKind,
+        mimeType,
+        title: msg.text,
+      });
+    }
+
+    const identity = await getOrCreateIdentityKeys();
+    const convId = peer.conversationId || deterministicConversationId(profile.deviceId, peer.deviceId);
+    const sharedKey = derivePairSharedKey(identity.ecdhPrivateBytes, keys.ecdh, convId);
+
+    const payload: MessagePayload = {
+      type,
+      text: msg.text,
+      replyToId: msg.replyToId,
+      replyPreview: msg.replyPreview,
       mediaKind,
-      mimeType,
-      title: msg.text,
+      media: mediaRef,
+    };
+
+    const envelope = await encryptAndSignEnvelope({
+      id: msg.id,
+      conversationId: convId,
+      senderDeviceId: profile.deviceId,
+      recipientDeviceId: peer.deviceId,
+      kind: 'msg',
+      payload,
+      sharedKey,
+      myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
+      sentAt: msg.createdAt,
     });
+
+    await relayClient.sendEnvelope(envelope);
+    await updateMessageStatus(msg.id, 'sent');
+    return 'sent';
+  } finally {
+    inFlightOutgoing.delete(msg.id);
   }
+}
+
+export async function sendMessageEdit(
+  peer: PairedPeer,
+  messageId: string,
+  text: string,
+  editedAt: number,
+): Promise<void> {
+  const profile = await loadProfile();
+  const keys = parsePeerKeys(peer);
+  if (!keys || !relayClient.isRegistered) return;
 
   const identity = await getOrCreateIdentityKeys();
   const convId = peer.conversationId || deterministicConversationId(profile.deviceId, peer.deviceId);
   const sharedKey = derivePairSharedKey(identity.ecdhPrivateBytes, keys.ecdh, convId);
 
-  const payload: MessagePayload = {
-    type,
-    text: msg.text,
-    replyToId: msg.replyToId,
-    replyPreview: msg.replyPreview,
-    mediaKind,
-    media: mediaRef,
-  };
-
-  const envelope = await encryptAndSignEnvelope({
-    id: msg.id,
+  const envelope = await encryptAndSignEnvelope<EditPayload>({
+    id: await generateId('edit'),
     conversationId: convId,
     senderDeviceId: profile.deviceId,
     recipientDeviceId: peer.deviceId,
-    kind: 'msg',
-    payload,
+    kind: 'edit',
+    payload: { messageId, text, editedAt },
     sharedKey,
     myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
-    sentAt: msg.createdAt,
   });
 
   await relayClient.sendEnvelope(envelope);
-  await updateMessageStatus(msg.id, 'sent');
-  return 'sent';
+}
+
+export async function sendMessageDelete(peer: PairedPeer, messageId: string): Promise<void> {
+  const profile = await loadProfile();
+  const keys = parsePeerKeys(peer);
+  if (!keys || !relayClient.isRegistered) return;
+
+  const identity = await getOrCreateIdentityKeys();
+  const convId = peer.conversationId || deterministicConversationId(profile.deviceId, peer.deviceId);
+  const sharedKey = derivePairSharedKey(identity.ecdhPrivateBytes, keys.ecdh, convId);
+
+  const envelope = await encryptAndSignEnvelope<DeletePayload>({
+    id: await generateId('del'),
+    conversationId: convId,
+    senderDeviceId: profile.deviceId,
+    recipientDeviceId: peer.deviceId,
+    kind: 'delete',
+    payload: { messageId, deletedAt: Date.now() },
+    sharedKey,
+    myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
+  });
+
+  await relayClient.sendEnvelope(envelope);
 }
 
 export async function sendReadReceipt(peer: PairedPeer, messageIds: string[]): Promise<void> {
@@ -216,6 +278,9 @@ export async function sendReadReceipt(peer: PairedPeer, messageIds: string[]): P
   const profile = await loadProfile();
   const keys = parsePeerKeys(peer);
   if (!keys || !relayClient.isRegistered) return;
+
+  // Mark locally read immediately so receipts are sent strictly ONCE per message
+  await markMessagesReadLocally(messageIds);
 
   const identity = await getOrCreateIdentityKeys();
   const convId = peer.conversationId || deterministicConversationId(profile.deviceId, peer.deviceId);
@@ -235,107 +300,158 @@ export async function sendReadReceipt(peer: PairedPeer, messageIds: string[]): P
   await relayClient.sendEnvelope(envelope).catch(() => {});
 }
 
-export async function processIncomingEnvelope(envelope: EncryptedEnvelope): Promise<StoredMessage | null> {
-  const [profile, peer] = await Promise.all([loadProfile(), getPrimaryPeer()]);
-  if (!peer || peer.deviceId !== envelope.senderDeviceId) return null;
-  if (envelope.recipientDeviceId !== profile.deviceId) return null;
-
-  const keys = parsePeerKeys(peer);
-  if (!keys) return null;
-
-  const identity = await getOrCreateIdentityKeys();
-  const sharedKey = derivePairSharedKey(
-    identity.ecdhPrivateBytes,
-    keys.ecdh,
-    envelope.conversationId,
-  );
-
-  if (envelope.kind === 'receipt') {
-    const receipt = decryptAndVerifyEnvelope<ReceiptPayload>({
-      envelope,
-      sharedKey,
-      peerEcdsaPublicJwk: keys.ecdsa,
-    });
-    for (const id of receipt.messageIds) {
-      await updateMessageStatus(id, receipt.status);
-    }
-    await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
-    return null;
+export async function processIncomingEnvelope(
+  envelope: EncryptedEnvelope,
+): Promise<IncomingProcessResult> {
+  if (inFlightIncoming.has(envelope.id)) {
+    return { chatChanged: false, vaultChanged: false };
   }
+  inFlightIncoming.add(envelope.id);
 
-  if (envelope.kind === 'msg') {
-    const payload = decryptAndVerifyEnvelope<MessagePayload>({
-      envelope,
-      sharedKey,
-      peerEcdsaPublicJwk: keys.ecdsa,
-    });
+  try {
+    const [profile, peer] = await Promise.all([loadProfile(), getPrimaryPeer()]);
+    if (!peer || peer.deviceId !== envelope.senderDeviceId) {
+      return { chatChanged: false, vaultChanged: false };
+    }
+    if (envelope.recipientDeviceId !== profile.deviceId) {
+      return { chatChanged: false, vaultChanged: false };
+    }
 
-    let localMediaUri: string | null = null;
-    const mediaKind = payload.media?.mediaKind ?? payload.mediaKind ?? null;
+    const keys = parsePeerKeys(peer);
+    if (!keys) return { chatChanged: false, vaultChanged: false };
 
-    if (payload.media?.blobId) {
-      try {
-        const localId = await generateId('media');
-        const downloaded = await downloadAndDecryptMedia({
-          localId,
-          media: payload.media,
-        });
-        localMediaUri = downloaded.uri;
-        await saveMediaItem({
-          id: localId,
-          kind: payload.media.mediaKind,
-          uri: downloaded.uri,
-          title: payload.media.title || `${payload.media.mediaKind === 'video' ? 'Video' : 'Photo'} Snap`,
-          mimeType: payload.media.mimeType,
-          sizeBytes: downloaded.sizeBytes,
-          saved: false,
-          favourite: false,
-          source: 'snap',
-          direction: 'received',
-          createdAt: envelope.sentAt,
-        });
-      } catch {
-        // Keep message text fallback if blob already expired/missing
+    const identity = await getOrCreateIdentityKeys();
+    const sharedKey = derivePairSharedKey(
+      identity.ecdhPrivateBytes,
+      keys.ecdh,
+      envelope.conversationId,
+    );
+
+    if (envelope.kind === 'receipt') {
+      const receipt = decryptAndVerifyEnvelope<ReceiptPayload>({
+        envelope,
+        sharedKey,
+        peerEcdsaPublicJwk: keys.ecdsa,
+      });
+      await Promise.all(receipt.messageIds.map((id) => updateMessageStatus(id, receipt.status)));
+      relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged: false };
+    }
+
+    if (envelope.kind === 'edit') {
+      const payload = decryptAndVerifyEnvelope<EditPayload>({
+        envelope,
+        sharedKey,
+        peerEcdsaPublicJwk: keys.ecdsa,
+      });
+      const existing = await getMessageMeta(payload.messageId);
+      if (existing && existing.senderId === envelope.senderDeviceId) {
+        await updateMessageText(payload.messageId, payload.text, payload.editedAt);
       }
+      relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged: false };
     }
 
-    const stored: StoredMessage = {
-      id: envelope.id,
-      peerId: envelope.senderDeviceId,
-      senderId: envelope.senderDeviceId,
-      direction: 'received',
-      text: payload.text,
-      replyToId: payload.replyToId ?? null,
-      replyPreview: payload.replyPreview ?? null,
-      mediaId: localMediaUri,
-      mediaKind,
-      status: 'delivered',
-      createdAt: envelope.sentAt,
-    };
-    await saveMessage(stored);
-    await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
-    return stored;
-  }
+    if (envelope.kind === 'delete') {
+      const payload = decryptAndVerifyEnvelope<DeletePayload>({
+        envelope,
+        sharedKey,
+        peerEcdsaPublicJwk: keys.ecdsa,
+      });
+      let deletedMedia = false;
+      const existing = await getMessageMeta(payload.messageId);
+      if (existing && existing.senderId === envelope.senderDeviceId) {
+        const res = await deleteMessageById(payload.messageId, true);
+        deletedMedia = res.deletedMedia;
+      }
+      relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged: deletedMedia };
+    }
 
-  await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
-  return null;
+    if (envelope.kind === 'msg') {
+      const payload = decryptAndVerifyEnvelope<MessagePayload>({
+        envelope,
+        sharedKey,
+        peerEcdsaPublicJwk: keys.ecdsa,
+      });
+
+      let localMediaUri: string | null = null;
+      const mediaKind = payload.media?.mediaKind ?? payload.mediaKind ?? null;
+      let vaultChanged = false;
+
+      if (payload.media?.blobId) {
+        try {
+          const localId = await generateId('media');
+          const downloaded = await downloadAndDecryptMedia({
+            localId,
+            media: payload.media,
+          });
+          localMediaUri = downloaded.uri;
+          await saveMediaItem({
+            id: localId,
+            kind: payload.media.mediaKind,
+            uri: downloaded.uri,
+            title:
+              payload.media.title ||
+              `${payload.media.mediaKind === 'video' ? 'Video' : payload.media.mediaKind === 'audio' ? 'Voice note' : 'Photo'} Snap`,
+            mimeType: payload.media.mimeType,
+            sizeBytes: downloaded.sizeBytes,
+            saved: false,
+            favourite: false,
+            source: payload.media.mediaKind === 'audio' ? 'chat' : 'snap',
+            direction: 'received',
+            createdAt: envelope.sentAt,
+          });
+          vaultChanged = true;
+        } catch {
+          // Keep message row if blob expired/missing
+        }
+      }
+
+      const stored: StoredMessage = {
+        id: envelope.id,
+        peerId: envelope.senderDeviceId,
+        senderId: envelope.senderDeviceId,
+        direction: 'received',
+        text: payload.text,
+        replyToId: payload.replyToId ?? null,
+        replyPreview: payload.replyPreview ?? null,
+        mediaId: localMediaUri,
+        mediaKind,
+        status: 'delivered',
+        editedAt: null,
+        starred: false,
+        createdAt: envelope.sentAt,
+      };
+      await saveMessage(stored);
+      relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged, msg: stored };
+    }
+
+    relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+    return { chatChanged: false, vaultChanged: false };
+  } finally {
+    inFlightIncoming.delete(envelope.id);
+  }
 }
 
-/**
- * Pulls incoming queued envelopes AND retries outgoing pending messages on reconnect.
- */
-export async function syncPendingEnvelopes(): Promise<number> {
-  if (!relayClient.isRegistered) return 0;
-  let count = 0;
+export async function syncPendingEnvelopes(): Promise<{ chatChanged: boolean; vaultChanged: boolean }> {
+  if (!relayClient.isRegistered) return { chatChanged: false, vaultChanged: false };
+  let chatChanged = false;
+  let vaultChanged = false;
 
   try {
     const pending = await relayClient.fetchPendingEnvelopes();
     for (const env of pending) {
-      const saved = await processIncomingEnvelope(env).catch(() => null);
-      if (saved) count++;
+      const res = await processIncomingEnvelope(env).catch(() => ({
+        chatChanged: false,
+        vaultChanged: false,
+      }));
+      if (res.chatChanged) chatChanged = true;
+      if (res.vaultChanged) vaultChanged = true;
     }
   } catch {
-    // Ignore transient fetch failure
+    // Ignore transient fetch error
   }
 
   try {
@@ -343,18 +459,19 @@ export async function syncPendingEnvelopes(): Promise<number> {
     if (peer) {
       const outgoing = await listPendingOutgoingMessages(peer.deviceId);
       for (const msg of outgoing) {
+        if (inFlightOutgoing.has(msg.id)) continue;
         const status = await sendEncryptedMessage(
           peer,
           msg,
           msg.mediaId ? 'snap' : 'text',
           msg.mediaKind ?? undefined,
         ).catch(() => 'pending' as const);
-        if (status === 'sent') count++;
+        if (status === 'sent') chatChanged = true;
       }
     }
   } catch {
-    // Retry on next reconnect
+    // Retry next reconnect
   }
 
-  return count;
+  return { chatChanged, vaultChanged };
 }

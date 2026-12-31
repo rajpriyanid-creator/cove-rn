@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RTCView } from 'react-native-webrtc';
@@ -18,6 +18,43 @@ function formatTimer(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+const IDLE_CALL: ActiveCallSnapshot = {
+  phase: 'idle',
+  callId: null,
+  peerId: null,
+  peerName: 'Contact',
+  kind: 'audio',
+  direction: 'outgoing',
+  muted: false,
+  cameraOff: false,
+  durationSec: 0,
+  localStream: null,
+  remoteStream: null,
+  remoteStreamRev: 0,
+  statusNote: null,
+  error: null,
+};
+
+/**
+ * Isolated call host so 1s call timer ticks NEVER re-render the tab navigator.
+ */
+export function CallOverlayHost({ onCallEnded }: { onCallEnded?: () => void }) {
+  const [call, setCall] = useState<ActiveCallSnapshot>(IDLE_CALL);
+
+  useEffect(() => {
+    let prevPhase = 'idle';
+    return webrtcCallManager.subscribe((snapshot) => {
+      setCall(snapshot);
+      if (prevPhase !== 'idle' && snapshot.phase === 'idle') {
+        onCallEnded?.();
+      }
+      prevPhase = snapshot.phase;
+    });
+  }, [onCallEnded]);
+
+  return <CallOverlay call={call} />;
 }
 
 export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
@@ -67,7 +104,7 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
         ) : null}
 
         {isVideo && call.localStream && !call.cameraOff ? (
-          <View style={[styles.localPreview, { top: insets.top + spacing.lg }]}>
+          <View style={[styles.localPreview, { bottom: Math.max(insets.bottom, spacing.xl) + 96 }]}>
             <RTCView
               streamURL={call.localStream.toURL()}
               style={StyleSheet.absoluteFill}
@@ -175,10 +212,10 @@ const styles = StyleSheet.create({
   topMeta: {
     alignItems: 'center',
     marginTop: spacing.xxl,
-    backgroundColor: 'rgba(0,0,0,0.55)',
+    backgroundColor: colors.overlay,
     paddingVertical: spacing.md,
-    paddingHorizontal: spacing.lg,
-    borderRadius: radius.md,
+    paddingHorizontal: spacing.xl,
+    borderRadius: radius.lg,
     alignSelf: 'center',
     maxWidth: '88%',
   },
@@ -217,8 +254,8 @@ const styles = StyleSheet.create({
     marginBottom: spacing.lg,
   },
   ctrlBtn: {
-    width: 56,
-    height: 56,
+    width: 58,
+    height: 58,
     borderRadius: radius.full,
     backgroundColor: colors.cardElevated,
     borderWidth: 1,
@@ -231,16 +268,16 @@ const styles = StyleSheet.create({
     borderColor: colors.accent,
   },
   endBtn: {
-    width: 64,
-    height: 64,
+    width: 66,
+    height: 66,
     borderRadius: radius.full,
     backgroundColor: colors.danger,
     alignItems: 'center',
     justifyContent: 'center',
   },
   acceptBtn: {
-    width: 64,
-    height: 64,
+    width: 66,
+    height: 66,
     borderRadius: radius.full,
     backgroundColor: colors.accent,
     alignItems: 'center',

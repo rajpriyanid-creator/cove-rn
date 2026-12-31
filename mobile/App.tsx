@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
 import * as ScreenCapture from 'expo-screen-capture';
@@ -23,7 +23,7 @@ import {
   Phone,
   User,
 } from 'lucide-react-native';
-import { CallOverlay } from './src/components/CallOverlay';
+import { CallOverlayHost } from './src/components/CallOverlay';
 import { relayClient } from './src/core/relay';
 import {
   ensureRelaySession,
@@ -33,7 +33,7 @@ import {
   syncPendingEnvelopes,
 } from './src/core/session';
 import { clearPeers, getPrimaryPeer, loadProfile, loadSettings, PairedPeer } from './src/core/storage';
-import { ActiveCallSnapshot, webrtcCallManager } from './src/core/webrtc';
+import { webrtcCallManager } from './src/core/webrtc';
 import { CallsScreen } from './src/screens/CallsScreen';
 import { ChatScreen } from './src/screens/ChatScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
@@ -73,7 +73,10 @@ const TAB_ICONS: Record<keyof TabParamList, typeof MessageCircle> = {
   Profile: User,
 };
 
-function CoveBottomTabBar({ state, navigation }: MaterialTopTabBarProps) {
+const CoveBottomTabBar = React.memo(function CoveBottomTabBar({
+  state,
+  navigation,
+}: MaterialTopTabBarProps) {
   const insets = useSafeAreaInsets();
   const bottomPad = Math.max(insets.bottom, 8);
 
@@ -114,13 +117,14 @@ function CoveBottomTabBar({ state, navigation }: MaterialTopTabBarProps) {
             <Text style={[styles.tabLabel, focused ? styles.tabLabelActive : styles.tabLabelInactive]}>
               {route.name}
             </Text>
-            <View style={[styles.activeRule, !focused && styles.inactiveRule]} />
           </Pressable>
         );
       })}
     </View>
   );
-}
+});
+
+const renderTabBar = (props: MaterialTopTabBarProps) => <CoveBottomTabBar {...props} />;
 
 function CoveNavigator() {
   const peerRef = useRef<PairedPeer | null>(null);
@@ -129,25 +133,18 @@ function CoveNavigator() {
   const [callsRefresh, setCallsRefresh] = useState(0);
   const [profileVersion, setProfileVersion] = useState(0);
   const [pendingSnap, setPendingSnap] = useState<{
+    id: string;
     uri: string;
     kind: 'photo' | 'video';
   } | null>(null);
-  const [activeCall, setActiveCall] = useState<ActiveCallSnapshot>({
-    phase: 'idle',
-    callId: null,
-    peerId: null,
-    peerName: 'Contact',
-    kind: 'audio',
-    direction: 'outgoing',
-    muted: false,
-    cameraOff: false,
-    durationSec: 0,
-    localStream: null,
-    remoteStream: null,
-    remoteStreamRev: 0,
-    statusNote: null,
-    error: null,
-  });
+
+  const handleSavedToVault = useCallback(() => setVaultRefresh((n) => n + 1), []);
+  const handleConsumePendingSnap = useCallback(() => setPendingSnap(null), []);
+  const handleProfileChanged = useCallback(() => setProfileVersion((n) => n + 1), []);
+  const handleCallEnded = useCallback(() => setCallsRefresh((n) => n + 1), []);
+  const handlePeerChanged = useCallback((p: PairedPeer | null) => {
+    peerRef.current = p;
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -167,21 +164,22 @@ function CoveNavigator() {
   }, [profileVersion]);
 
   useEffect(() => {
-    const unsubCall = webrtcCallManager.subscribe((snapshot) => {
-      setActiveCall(snapshot);
-      if (snapshot.phase === 'idle') {
-        setCallsRefresh((n) => n + 1);
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        relayClient.forceReconnect();
+        syncPendingEnvelopes().then((res) => {
+          if (res.chatChanged) setChatRefresh((n) => n + 1);
+          if (res.vaultChanged) setVaultRefresh((n) => n + 1);
+        });
       }
     });
 
     const unsubRelay = relayClient.subscribe({
       onStateChange: (state) => {
         if (state === 'connected') {
-          syncPendingEnvelopes().then((count) => {
-            if (count > 0) {
-              setChatRefresh((n) => n + 1);
-              setVaultRefresh((n) => n + 1);
-            }
+          syncPendingEnvelopes().then((res) => {
+            if (res.chatChanged) setChatRefresh((n) => n + 1);
+            if (res.vaultChanged) setVaultRefresh((n) => n + 1);
           });
         }
       },
@@ -202,13 +200,12 @@ function CoveNavigator() {
         }
       },
       onEnvelope: async (envelope) => {
-        const saved = await processIncomingEnvelope(envelope).catch(() => null);
-        if (saved) {
-          setChatRefresh((n) => n + 1);
-          if (saved.mediaId) setVaultRefresh((n) => n + 1);
-        } else if (envelope.kind === 'receipt') {
-          setChatRefresh((n) => n + 1);
-        }
+        const res = await processIncomingEnvelope(envelope).catch(() => ({
+          chatChanged: false,
+          vaultChanged: false,
+        }));
+        if (res.chatChanged) setChatRefresh((n) => n + 1);
+        if (res.vaultChanged) setVaultRefresh((n) => n + 1);
       },
       onCallSignal: (fromDeviceId, signal) => {
         const cached = peerRef.current;
@@ -218,7 +215,7 @@ function CoveNavigator() {
     });
 
     return () => {
-      unsubCall();
+      appStateSub.remove();
       unsubRelay();
     };
   }, []);
@@ -228,7 +225,7 @@ function CoveNavigator() {
       <Tab.Navigator
         initialRouteName="Chat"
         tabBarPosition="bottom"
-        tabBar={(props) => <CoveBottomTabBar {...props} />}
+        tabBar={renderTabBar}
         screenOptions={{
           swipeEnabled: true,
           lazy: true,
@@ -241,9 +238,9 @@ function CoveNavigator() {
         <Tab.Screen name="Snap">
           {({ navigation }) => (
             <SnapScreen
-              onSavedToVault={() => setVaultRefresh((n) => n + 1)}
+              onSavedToVault={handleSavedToVault}
               onSendToChat={(uri, kind) => {
-                setPendingSnap({ uri, kind });
+                setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind });
                 setVaultRefresh((n) => n + 1);
                 navigation.navigate('Chat');
               }}
@@ -255,12 +252,11 @@ function CoveNavigator() {
             <ChatScreen
               onOpenSnap={() => navigation.navigate('Snap')}
               pendingSnap={pendingSnap}
-              onConsumePendingSnap={() => setPendingSnap(null)}
+              onConsumePendingSnap={handleConsumePendingSnap}
               profileVersion={profileVersion}
               refreshToken={chatRefresh}
-              onPeerChanged={(p) => {
-                peerRef.current = p;
-              }}
+              onPeerChanged={handlePeerChanged}
+              onMediaChanged={handleSavedToVault}
             />
           )}
         </Tab.Screen>
@@ -268,15 +264,11 @@ function CoveNavigator() {
           {() => <VaultScreen refreshToken={vaultRefresh} />}
         </Tab.Screen>
         <Tab.Screen name="Profile">
-          {() => (
-            <ProfileScreen
-              onProfileChanged={() => setProfileVersion((n) => n + 1)}
-            />
-          )}
+          {() => <ProfileScreen onProfileChanged={handleProfileChanged} />}
         </Tab.Screen>
       </Tab.Navigator>
 
-      <CallOverlay call={activeCall} />
+      <CallOverlayHost onCallEnded={handleCallEnded} />
     </View>
   );
 }
@@ -302,31 +294,27 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgSecondary,
     borderTopColor: colors.border,
     borderTopWidth: 1,
-    paddingTop: 6,
+    paddingTop: 8,
   },
   tabItem: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 3,
+    gap: 4,
   },
   iconBox: {
-    width: 42,
-    height: 28,
-    borderRadius: radius.sm,
+    width: 48,
+    height: 30,
+    borderRadius: radius.full,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: 'transparent',
   },
   iconBoxActive: {
     backgroundColor: colors.cardElevated,
-    borderColor: colors.borderStrong,
   },
   tabLabel: {
     fontSize: 10,
-    letterSpacing: 0.4,
-    textTransform: 'uppercase',
+    letterSpacing: 0.3,
   },
   tabLabelActive: {
     color: colors.textPrimary,
@@ -335,13 +323,5 @@ const styles = StyleSheet.create({
   tabLabelInactive: {
     color: colors.textSecondary,
     fontWeight: '500',
-  },
-  activeRule: {
-    width: 14,
-    height: 1.5,
-    backgroundColor: colors.accent,
-  },
-  inactiveRule: {
-    backgroundColor: 'transparent',
   },
 });

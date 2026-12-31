@@ -11,7 +11,11 @@ function formatMs(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function VoiceNoteBubble({
+// Single-active-player coordination across all voice bubbles
+let activeStopFn: (() => void) | null = null;
+let audioModeReady = false;
+
+export const VoiceNoteBubble = React.memo(function VoiceNoteBubble({
   uri,
   label,
   wide = false,
@@ -26,13 +30,17 @@ export function VoiceNoteBubble({
   const [durationMs, setDurationMs] = useState(0);
   const [busy, setBusy] = useState(false);
 
+  const stopLocally = () => {
+    setPlaying(false);
+    soundRef.current?.pauseAsync().catch(() => {});
+  };
+
   useEffect(() => {
     return () => {
+      if (activeStopFn === stopLocally) activeStopFn = null;
       const s = soundRef.current;
       soundRef.current = null;
-      if (s) {
-        s.unloadAsync().catch(() => {});
-      }
+      if (s) s.unloadAsync().catch(() => {});
     };
   }, [uri]);
 
@@ -44,6 +52,7 @@ export function VoiceNoteBubble({
     if (status.didJustFinish) {
       setPlaying(false);
       setPositionMs(0);
+      if (activeStopFn === stopLocally) activeStopFn = null;
       soundRef.current?.setPositionAsync(0).catch(() => {});
     }
   };
@@ -52,23 +61,31 @@ export function VoiceNoteBubble({
     if (busy) return;
     setBusy(true);
     try {
-      await Audio.setAudioModeAsync({
-        allowsRecordingIOS: false,
-        playsInSilentModeIOS: true,
-        shouldDuckAndroid: true,
-      });
+      if (!audioModeReady) {
+        await Audio.setAudioModeAsync({
+          allowsRecordingIOS: false,
+          playsInSilentModeIOS: true,
+          shouldDuckAndroid: true,
+        });
+        audioModeReady = true;
+      }
 
-      if (!soundRef.current) {
-        const { sound } = await Audio.Sound.createAsync(
-          { uri },
-          { shouldPlay: true },
-          onStatus,
-        );
-        soundRef.current = sound;
-      } else if (playing) {
-        await soundRef.current.pauseAsync();
+      if (playing) {
+        await soundRef.current?.pauseAsync();
+        if (activeStopFn === stopLocally) activeStopFn = null;
       } else {
-        await soundRef.current.playAsync();
+        if (activeStopFn && activeStopFn !== stopLocally) activeStopFn();
+        activeStopFn = stopLocally;
+        if (!soundRef.current) {
+          const { sound } = await Audio.Sound.createAsync(
+            { uri },
+            { shouldPlay: true },
+            onStatus,
+          );
+          soundRef.current = sound;
+        } else {
+          await soundRef.current.playAsync();
+        }
       }
     } catch {
       setPlaying(false);
@@ -97,15 +114,13 @@ export function VoiceNoteBubble({
         <View style={styles.barTrack}>
           <View style={[styles.barFill, { width: `${Math.round(progress * 100)}%` }]} />
         </View>
-        <View style={styles.metaRow}>
-          <Text style={styles.metaText} numberOfLines={1}>
-            {durationMs > 0 ? formatMs(playing ? positionMs : durationMs) : label || 'Voice note'}
-          </Text>
-        </View>
+        <Text style={styles.metaText} numberOfLines={1}>
+          {durationMs > 0 ? formatMs(playing ? positionMs : durationMs) : label || 'Voice note'}
+        </Text>
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: {
@@ -120,11 +135,11 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 320,
     paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.md,
+    paddingHorizontal: spacing.sm,
   },
   playBtn: {
-    width: 34,
-    height: 34,
+    width: 36,
+    height: 36,
     borderRadius: radius.full,
     backgroundColor: colors.accent,
     alignItems: 'center',
@@ -142,11 +157,8 @@ const styles = StyleSheet.create({
   },
   barFill: {
     height: '100%',
+    borderRadius: radius.full,
     backgroundColor: colors.accent,
-  },
-  metaRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
   },
   metaText: {
     fontSize: 10,

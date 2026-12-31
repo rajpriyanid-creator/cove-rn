@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
@@ -13,8 +14,12 @@ const STATE_FILE = path.join(DATA_DIR, 'relay_state.json');
 const INVITE_TTL_MS = 15 * 60 * 1000;
 const ENVELOPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const BLOB_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ACKED_ID_TTL_MS = 5 * 60 * 1000;
 const MAX_ENVELOPES_PER_DEVICE = 500;
-const MAX_BLOB_BYTES = 20 * 1024 * 1024; // 20 MB encrypted blob ceiling
+const MAX_BLOB_BYTES = 20 * 1024 * 1024;
+
+const DEFAULT_TURN_URLS =
+  'turn:global.relay.metered.ca:80,turn:global.relay.metered.ca:80?transport=tcp,turn:global.relay.metered.ca:443,turns:global.relay.metered.ca:443?transport=tcp';
 
 fs.mkdirSync(BLOBS_DIR, { recursive: true });
 
@@ -37,29 +42,61 @@ function generateInviteCode() {
 }
 
 // Persistent zero-knowledge relay store (ciphertext + public routing metadata only)
-const devices = new Map(); // deviceId -> { deviceId, tokenHash, publicKeys, lastSeenAt }
+const devices = new Map(); // deviceId -> device
+const tokenIndex = new Map(); // tokenHash -> device (O(1) auth)
 const invites = new Map(); // codeHash -> { inviteId, creatorDeviceId, expiresAt }
 const pairings = new Map(); // deviceId -> Map<peerId, { conversationId, pairedAt }>
 const pendingEnvelopes = new Map(); // recipientDeviceId -> EncryptedEnvelope[]
+const recentAckedIds = new Map(); // envelopeId -> ackedAt (prevents retry duplicate delivery)
 const blobs = new Map(); // blobId -> { blobId, senderDeviceId, recipientDeviceId, sizeBytes, expiresAt }
 const sockets = new Map(); // deviceId -> WebSocket
 
 let saveTimer = null;
+let saveInFlight = false;
+let saveDirty = false;
+
+function indexDevice(dev) {
+  const prev = devices.get(dev.deviceId);
+  if (prev?.tokenHash) tokenIndex.delete(prev.tokenHash);
+  devices.set(dev.deviceId, dev);
+  if (dev.tokenHash) tokenIndex.set(dev.tokenHash, dev);
+}
 
 function loadState() {
   try {
     if (!fs.existsSync(STATE_FILE)) return;
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    for (const d of raw.devices || []) devices.set(d.deviceId, d);
-    for (const [owner, list] of raw.pairings || []) {
-      pairings.set(owner, new Map(list));
-    }
-    for (const [rec, list] of raw.pendingEnvelopes || []) {
-      pendingEnvelopes.set(rec, list);
-    }
+    for (const d of raw.devices || []) indexDevice(d);
+    for (const [owner, list] of raw.pairings || []) pairings.set(owner, new Map(list));
+    for (const [rec, list] of raw.pendingEnvelopes || []) pendingEnvelopes.set(rec, list);
     for (const b of raw.blobs || []) blobs.set(b.blobId, b);
   } catch (err) {
     console.warn('Could not load relay state:', err?.message || err);
+  }
+}
+
+async function flushState() {
+  if (saveInFlight) {
+    saveDirty = true;
+    return;
+  }
+  saveInFlight = true;
+  saveDirty = false;
+  try {
+    const snapshot = {
+      devices: Array.from(devices.values()),
+      pairings: Array.from(pairings.entries()).map(([k, m]) => [k, Array.from(m.entries())]),
+      pendingEnvelopes: Array.from(pendingEnvelopes.entries()),
+      blobs: Array.from(blobs.values()),
+    };
+    const tmp = `${STATE_FILE}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(snapshot), 'utf8');
+    await fsp.rename(tmp, STATE_FILE);
+  } catch (err) {
+    console.warn('Could not persist relay state:', err?.message || err);
+  } finally {
+    saveInFlight = false;
+    if (saveDirty) scheduleSave();
   }
 }
 
@@ -67,19 +104,7 @@ function scheduleSave() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    try {
-      const snapshot = {
-        devices: Array.from(devices.values()),
-        pairings: Array.from(pairings.entries()).map(([k, m]) => [k, Array.from(m.entries())]),
-        pendingEnvelopes: Array.from(pendingEnvelopes.entries()),
-        blobs: Array.from(blobs.values()),
-      };
-      const tmp = `${STATE_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(snapshot), 'utf8');
-      fs.renameSync(tmp, STATE_FILE);
-    } catch (err) {
-      console.warn('Could not persist relay state:', err?.message || err);
-    }
+    flushState();
   }, 400);
 }
 
@@ -122,21 +147,31 @@ function peerPayload(peerId, pairMeta) {
 }
 
 function storeEnvelope(env) {
+  if (recentAckedIds.has(env.id)) return false;
   const list = pendingEnvelopes.get(env.recipientDeviceId) || [];
-  if (list.some((e) => e.id === env.id)) return;
+  if (list.some((e) => e.id === env.id)) return false;
   if (list.length >= MAX_ENVELOPES_PER_DEVICE) list.shift();
   list.push(env);
   pendingEnvelopes.set(env.recipientDeviceId, list);
   scheduleSave();
+  return true;
 }
 
-function removeBlobFile(blobId) {
+function ackEnvelopeList(deviceId, ids) {
+  const now = Date.now();
+  const idSet = new Set(ids);
+  for (const id of idSet) recentAckedIds.set(id, now);
+  const list = pendingEnvelopes.get(deviceId) || [];
+  const remaining = list.filter((e) => !idSet.has(e.id));
+  if (remaining.length === 0) pendingEnvelopes.delete(deviceId);
+  else pendingEnvelopes.set(deviceId, remaining);
+  scheduleSave();
+  return remaining.length;
+}
+
+function removeBlobFileAsync(blobId) {
   const fp = blobFilePath(blobId);
-  if (fp) {
-    try {
-      if (fs.existsSync(fp)) fs.unlinkSync(fp);
-    } catch {}
-  }
+  if (fp) fsp.unlink(fp).catch(() => {});
 }
 
 function sweepExpired() {
@@ -144,6 +179,9 @@ function sweepExpired() {
   let changed = false;
   for (const [k, v] of invites.entries()) {
     if (v.expiresAt <= now) invites.delete(k);
+  }
+  for (const [id, ts] of recentAckedIds.entries()) {
+    if (now - ts > ACKED_ID_TTL_MS) recentAckedIds.delete(id);
   }
   for (const [devId, list] of pendingEnvelopes.entries()) {
     const kept = list.filter((e) => (e.expiresAt || now + 1) > now);
@@ -155,7 +193,7 @@ function sweepExpired() {
   }
   for (const [id, meta] of blobs.entries()) {
     if ((meta.expiresAt || now + 1) <= now) {
-      removeBlobFile(id);
+      removeBlobFileAsync(id);
       blobs.delete(id);
       changed = true;
     }
@@ -169,15 +207,10 @@ function authMiddleware(req, res, next) {
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
   if (!token) return res.status(401).json({ error: 'Missing bearer token' });
   const hash = sha256(token);
-  const b = Buffer.from(hash, 'hex');
-  for (const dev of devices.values()) {
-    const a = Buffer.from(dev.tokenHash, 'hex');
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      req.device = dev;
-      return next();
-    }
-  }
-  return res.status(401).json({ error: 'Invalid token' });
+  const dev = tokenIndex.get(hash);
+  if (!dev) return res.status(401).json({ error: 'Invalid token' });
+  req.device = dev;
+  return next();
 }
 
 const app = express();
@@ -208,7 +241,6 @@ app.post('/api/devices/register', (req, res) => {
   }
   const existing = devices.get(deviceId);
   if (existing) {
-    // Allow re-registration only with the same public identity fingerprint
     const existingFp = existing.publicKeys?.fingerprint;
     const nextFp = publicKeys?.fingerprint;
     if (existingFp && nextFp && existingFp !== nextFp) {
@@ -216,7 +248,7 @@ app.post('/api/devices/register', (req, res) => {
     }
   }
   const authToken = crypto.randomBytes(32).toString('base64url');
-  devices.set(deviceId, {
+  indexDevice({
     deviceId,
     tokenHash: sha256(authToken),
     publicKeys,
@@ -245,8 +277,7 @@ app.post('/api/pairing/accept', authMiddleware, (req, res) => {
   if (invite.creatorDeviceId === req.device.deviceId) {
     return res.status(400).json({ error: 'Cannot pair a device with itself' });
   }
-  const creatorDev = devices.get(invite.creatorDeviceId);
-  if (!creatorDev) {
+  if (!devices.get(invite.creatorDeviceId)) {
     invites.delete(hash);
     return res.status(404).json({ error: 'Inviting device no longer registered' });
   }
@@ -282,6 +313,16 @@ app.post('/api/pairing/revoke', authMiddleware, (req, res) => {
   const peerDeviceId = String(req.body?.peerDeviceId || '');
   pairings.get(req.device.deviceId)?.delete(peerDeviceId);
   pairings.get(peerDeviceId)?.delete(req.device.deviceId);
+  // Purge any queued envelopes between the revoked pair
+  const filterOut = (owner, other) => {
+    const list = pendingEnvelopes.get(owner);
+    if (!list) return;
+    const kept = list.filter((e) => e.senderDeviceId !== other);
+    if (kept.length === 0) pendingEnvelopes.delete(owner);
+    else pendingEnvelopes.set(owner, kept);
+  };
+  filterOut(req.device.deviceId, peerDeviceId);
+  filterOut(peerDeviceId, req.device.deviceId);
   scheduleSave();
   sendWs(peerDeviceId, { type: 'peer:revoked', deviceId: req.device.deviceId });
   res.json({ ok: true });
@@ -304,53 +345,75 @@ app.post('/api/envelopes', authMiddleware, (req, res) => {
     senderDeviceId: req.device.deviceId,
     expiresAt: env.expiresAt || Date.now() + ENVELOPE_TTL_MS,
   };
-  storeEnvelope(stored);
-  const deliveredLive = sendWs(stored.recipientDeviceId, { type: 'envelope:new', envelope: stored });
+  const isNew = storeEnvelope(stored);
+  const deliveredLive = isNew
+    ? sendWs(stored.recipientDeviceId, { type: 'envelope:new', envelope: stored })
+    : true;
   res.json({ id: stored.id, stored: true, deliveredLive });
 });
 
 app.post('/api/envelopes/ack', authMiddleware, (req, res) => {
-  const ids = new Set(Array.isArray(req.body?.envelopeIds) ? req.body.envelopeIds : []);
-  const list = pendingEnvelopes.get(req.device.deviceId) || [];
-  const remaining = list.filter((e) => !ids.has(e.id));
-  if (remaining.length === 0) pendingEnvelopes.delete(req.device.deviceId);
-  else pendingEnvelopes.set(req.device.deviceId, remaining);
-  scheduleSave();
-  res.json({ ok: true, remaining: remaining.length });
+  const ids = Array.isArray(req.body?.envelopeIds) ? req.body.envelopeIds : [];
+  const remaining = ackEnvelopeList(req.device.deviceId, ids);
+  res.json({ ok: true, remaining });
 });
 
-// --- Encrypted Media Blob Transfer (ciphertext only, zero-knowledge, delete on ACK/TTL) ---
+// Streaming encrypted media upload (zero full-file RAM buffering, non-blocking disk write)
+app.put('/api/media/:blobId', authMiddleware, (req, res) => {
+  const blobId = safeBlobId(req.params.blobId);
+  const recipientDeviceId = String(req.headers['x-recipient-id'] || '');
+  if (!blobId) return res.status(400).json({ error: 'Invalid blobId' });
+  if (!recipientDeviceId || !isPaired(req.device.deviceId, recipientDeviceId)) {
+    return res.status(403).json({ error: 'Recipient not paired' });
+  }
+  const fp = blobFilePath(blobId);
+  if (!fp) return res.status(400).json({ error: 'Invalid blob path' });
+  const tmpFp = `${fp}.tmp`;
 
-app.put(
-  '/api/media/:blobId',
-  authMiddleware,
-  express.raw({ type: 'application/octet-stream', limit: MAX_BLOB_BYTES }),
-  (req, res) => {
-    const blobId = safeBlobId(req.params.blobId);
-    const recipientDeviceId = String(req.headers['x-recipient-id'] || '');
-    if (!blobId) return res.status(400).json({ error: 'Invalid blobId' });
-    if (!recipientDeviceId || !isPaired(req.device.deviceId, recipientDeviceId)) {
-      return res.status(403).json({ error: 'Recipient not paired' });
-    }
-    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-      return res.status(400).json({ error: 'Empty encrypted blob' });
-    }
-    const fp = blobFilePath(blobId);
-    if (!fp) return res.status(400).json({ error: 'Invalid blob path' });
-    fs.writeFileSync(fp, req.body);
-    blobs.set(blobId, {
-      blobId,
-      senderDeviceId: req.device.deviceId,
-      recipientDeviceId,
-      sizeBytes: req.body.length,
-      expiresAt: Date.now() + BLOB_TTL_MS,
-    });
-    scheduleSave();
-    res.json({ blobId, sizeBytes: req.body.length, stored: true });
-  },
-);
+  let bytes = 0;
+  let aborted = false;
+  const out = fs.createWriteStream(tmpFp);
 
-app.get('/api/media/:blobId', authMiddleware, (req, res) => {
+  const fail = (status, msg) => {
+    if (aborted) return;
+    aborted = true;
+    out.destroy();
+    fsp.unlink(tmpFp).catch(() => {});
+    if (!res.headersSent) res.status(status).json({ error: msg });
+  };
+
+  req.on('data', (chunk) => {
+    bytes += chunk.length;
+    if (bytes > MAX_BLOB_BYTES) {
+      fail(413, 'Encrypted blob exceeds size limit');
+      req.destroy();
+    }
+  });
+  req.on('error', () => fail(500, 'Upload stream error'));
+  out.on('error', () => fail(500, 'Storage write error'));
+  out.on('finish', async () => {
+    if (aborted) return;
+    if (bytes === 0) return fail(400, 'Empty encrypted blob');
+    try {
+      await fsp.rename(tmpFp, fp);
+      blobs.set(blobId, {
+        blobId,
+        senderDeviceId: req.device.deviceId,
+        recipientDeviceId,
+        sizeBytes: bytes,
+        expiresAt: Date.now() + BLOB_TTL_MS,
+      });
+      scheduleSave();
+      res.json({ blobId, sizeBytes: bytes, stored: true });
+    } catch {
+      fail(500, 'Failed to finalize blob');
+    }
+  });
+
+  req.pipe(out);
+});
+
+app.get('/api/media/:blobId', authMiddleware, async (req, res) => {
   const blobId = safeBlobId(req.params.blobId);
   if (!blobId) return res.status(400).json({ error: 'Invalid blobId' });
   const meta = blobs.get(blobId);
@@ -359,7 +422,10 @@ app.get('/api/media/:blobId', authMiddleware, (req, res) => {
     return res.status(403).json({ error: 'Forbidden' });
   }
   const fp = blobFilePath(blobId);
-  if (!fp || !fs.existsSync(fp)) {
+  if (!fp) return res.status(400).json({ error: 'Invalid blob path' });
+  try {
+    await fsp.access(fp);
+  } catch {
     blobs.delete(blobId);
     scheduleSave();
     return res.status(404).json({ error: 'Blob missing on disk' });
@@ -377,14 +443,11 @@ app.delete('/api/media/:blobId', authMiddleware, (req, res) => {
   if (meta.recipientDeviceId !== req.device.deviceId && meta.senderDeviceId !== req.device.deviceId) {
     return res.status(403).json({ error: 'Forbidden' });
   }
-  removeBlobFile(blobId);
+  removeBlobFileAsync(blobId);
   blobs.delete(blobId);
   scheduleSave();
   res.json({ ok: true });
 });
-
-const DEFAULT_TURN_URLS =
-  'turn:global.relay.metered.ca:80,turn:global.relay.metered.ca:80?transport=tcp,turn:global.relay.metered.ca:443,turns:global.relay.metered.ca:443?transport=tcp';
 
 app.get('/api/ice-servers', authMiddleware, (_req, res) => {
   const iceServers = [
@@ -413,7 +476,30 @@ app.get('/api/ice-servers', authMiddleware, (_req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
 
+// Evict zombie mobile sockets every 30s so presence & deliveredLive stay accurate
+const wsHeartbeat = setInterval(() => {
+  for (const [devId, ws] of sockets.entries()) {
+    if (ws.isAlive === false) {
+      sockets.delete(devId);
+      try {
+        ws.terminate();
+      } catch {}
+      continue;
+    }
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch {}
+  }
+}, 30_000);
+wsHeartbeat.unref();
+
 wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
   let authedDeviceId = null;
   const authTimeout = setTimeout(() => {
     if (!authedDeviceId) {
@@ -425,6 +511,7 @@ wss.on('connection', (ws) => {
   }, 10_000);
 
   ws.on('message', (raw) => {
+    ws.isAlive = true;
     let msg;
     try {
       msg = JSON.parse(String(raw));
@@ -440,12 +527,8 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'auth') {
-      const dev = devices.get(String(msg.deviceId || ''));
-      const hash = sha256(String(msg.token || ''));
-      const ok =
-        dev &&
-        crypto.timingSafeEqual(Buffer.from(dev.tokenHash, 'hex'), Buffer.from(hash, 'hex'));
-      if (!ok) {
+      const dev = tokenIndex.get(sha256(String(msg.token || '')));
+      if (!dev || dev.deviceId !== String(msg.deviceId || '')) {
         try {
           ws.send(JSON.stringify({ type: 'auth:error', error: 'Invalid credentials' }));
           ws.close();
@@ -497,8 +580,10 @@ wss.on('connection', (ws) => {
         return;
       }
       const stored = { ...env, senderDeviceId: authedDeviceId, expiresAt: env.expiresAt || Date.now() + ENVELOPE_TTL_MS };
-      storeEnvelope(stored);
-      const deliveredLive = sendWs(stored.recipientDeviceId, { type: 'envelope:new', envelope: stored });
+      const isNew = storeEnvelope(stored);
+      const deliveredLive = isNew
+        ? sendWs(stored.recipientDeviceId, { type: 'envelope:new', envelope: stored })
+        : true;
       try {
         ws.send(JSON.stringify({ type: 'envelope:sent', id: stored.id, stored: true, deliveredLive }));
       } catch {}
@@ -506,11 +591,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'envelope:ack' && Array.isArray(msg.envelopeIds)) {
-      const ids = new Set(msg.envelopeIds);
-      const remaining = (pendingEnvelopes.get(authedDeviceId) || []).filter((e) => !ids.has(e.id));
-      if (remaining.length === 0) pendingEnvelopes.delete(authedDeviceId);
-      else pendingEnvelopes.set(authedDeviceId, remaining);
-      scheduleSave();
+      ackEnvelopeList(authedDeviceId, msg.envelopeIds);
       return;
     }
 

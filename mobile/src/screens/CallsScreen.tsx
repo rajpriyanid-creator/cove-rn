@@ -62,7 +62,7 @@ export function CallsScreen({ refreshToken = 0 }: { refreshToken?: number }) {
 
   const startCall = useCallback(
     async (kind: 'audio' | 'video') => {
-      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       if (!peer) {
         Alert.alert('Pair a contact', 'Pair with your contact in Chat to place a call.');
         return;
@@ -207,7 +207,7 @@ const styles = StyleSheet.create({
   headerBtn: {
     width: 38,
     height: 38,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
@@ -233,9 +233,9 @@ const styles = StyleSheet.create({
     gap: spacing.md,
   },
   avatar: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.sm,
+    width: 42,
+    height: 42,
+    borderRadius: radius.full,
     backgroundColor: colors.bgSecondary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -271,9 +271,9 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   iconAction: {
-    width: 30,
-    height: 30,
-    borderRadius: radius.sm,
+    width: 32,
+    height: 32,
+    borderRadius: radius.full,
     backgroundColor: colors.bgSecondary,
     borderWidth: 1,
     borderColor: colors.border,

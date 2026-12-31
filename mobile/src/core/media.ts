@@ -163,7 +163,8 @@ export async function downloadAndDecryptMedia(params: {
     await FileSystem.writeAsStringAsync(dest, bytesToBase64(plainBytes), {
       encoding: FileSystem.EncodingType.Base64,
     });
-    await relayClient.deleteMediaBlob(params.media.blobId).catch(() => {});
+    // Fire-and-forget cleanup on relay so receiving never stalls on HTTP DELETE
+    relayClient.deleteMediaBlob(params.media.blobId).catch(() => {});
 
     return { uri: dest, sizeBytes: plainBytes.length };
   } finally {
