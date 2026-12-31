@@ -5,7 +5,7 @@
  * - Key agreement:  ECDH (NIST P-256)
  * - Signatures:     ECDSA (NIST P-256, SHA-256, IEEE P1363 raw 64-byte r||s)
  * - Key derivation: HKDF-SHA256
- * - Cipher:         AES-256-GCM with fresh 96-bit random IV per envelope
+ * - Cipher:         AES-256-GCM with fresh 96-bit random IV per envelope/blob
  * - CSPRNG:         expo-crypto (Android SecureRandom)
  * - Key storage:    Android Keystore (expo-secure-store, WHEN_UNLOCKED_THIS_DEVICE_ONLY)
  */
@@ -50,12 +50,23 @@ export interface EncryptedEnvelope {
   kind: 'msg' | 'receipt' | 'edit' | 'delete' | 'reaction' | 'revoke';
 }
 
+export interface EncryptedMediaRef {
+  blobId: string;
+  mediaKeyB64: string;
+  mediaIvB64: string;
+  mimeType: string;
+  sizeBytes: number;
+  mediaKind: 'photo' | 'video' | 'audio';
+  title?: string;
+}
+
 export interface MessagePayload {
   type: 'text' | 'snap' | 'system';
   text: string;
   replyToId?: string | null;
   replyPreview?: string | null;
-  mediaKind?: 'photo' | 'video';
+  mediaKind?: 'photo' | 'video' | 'audio';
+  media?: EncryptedMediaRef;
 }
 
 export interface ReceiptPayload {
@@ -70,32 +81,38 @@ const KEYSTORE_OPTIONS: SecureStore.SecureStoreOptions = {
 const KEYSTORE_KEYS = {
   ecdhPriv: 'cove_e2ee_ecdh_priv_v1',
   ecdsaPriv: 'cove_e2ee_ecdsa_priv_v1',
-  fingerprint: 'cove_e2ee_fp_v1',
 } as const;
 
 let cachedIdentity: DeviceIdentityKeys | null = null;
 
-// --- Encoding helpers (no Buffer dependency needed on Hermes) ---
+// --- Fast encoding helpers (O(n), zero Buffer dependency on Hermes) ---
 
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 3) {
+  const chunks: string[] = [];
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
     const a = bytes[i];
-    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const b = i + 1 < len ? bytes[i + 1] : 0;
+    const c = i + 2 < len ? bytes[i + 2] : 0;
     const triplet = (a << 16) | (b << 8) | c;
-    out += BASE64_CHARS[(triplet >> 18) & 63];
-    out += BASE64_CHARS[(triplet >> 12) & 63];
-    out += i + 1 < bytes.length ? BASE64_CHARS[(triplet >> 6) & 63] : '=';
-    out += i + 2 < bytes.length ? BASE64_CHARS[triplet & 63] : '=';
+    chunks.push(
+      BASE64_CHARS[(triplet >> 18) & 63],
+      BASE64_CHARS[(triplet >> 12) & 63],
+      i + 1 < len ? BASE64_CHARS[(triplet >> 6) & 63] : '=',
+      i + 2 < len ? BASE64_CHARS[triplet & 63] : '=',
+    );
   }
-  return out;
+  return chunks.join('');
 }
 
 export function base64ToBytes(input: string): Uint8Array {
   const clean = input.replace(/[^A-Za-z0-9+/=]/g, '');
+  if (clean.length === 0) return new Uint8Array(0);
+  if (clean.length % 4 !== 0) {
+    throw new Error('Invalid base64 length');
+  }
   const len = clean.length;
   const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
   const out = new Uint8Array((len * 3) / 4 - pad);
@@ -163,7 +180,6 @@ function canonicalJwk(jwk: EcPublicJwk): string {
 }
 
 function publicKeyToJwk(privBytes: Uint8Array, ops: string[]): EcPublicJwk {
-  // Uncompressed SEC1 point: 0x04 || x (32 bytes) || y (32 bytes)
   const pub = p256.getPublicKey(privBytes, false);
   return {
     kty: 'EC',
@@ -178,6 +194,9 @@ function publicKeyToJwk(privBytes: Uint8Array, ops: string[]): EcPublicJwk {
 function jwkToUncompressedPublic(jwk: EcPublicJwk): Uint8Array {
   const x = base64UrlToBytes(jwk.x);
   const y = base64UrlToBytes(jwk.y);
+  if (x.length !== 32 || y.length !== 32) {
+    throw new Error('Invalid P-256 public key coordinates');
+  }
   const out = new Uint8Array(65);
   out[0] = 0x04;
   out.set(x, 1);
@@ -221,7 +240,7 @@ export function deterministicConversationId(aDeviceId: string, bDeviceId: string
 export async function getOrCreateIdentityKeys(): Promise<DeviceIdentityKeys> {
   if (cachedIdentity) return cachedIdentity;
 
-  let [ecdhHex, ecdsaHex] = await Promise.all([
+  const [ecdhHex, ecdsaHex] = await Promise.all([
     SecureStore.getItemAsync(KEYSTORE_KEYS.ecdhPriv, KEYSTORE_OPTIONS),
     SecureStore.getItemAsync(KEYSTORE_KEYS.ecdsaPriv, KEYSTORE_OPTIONS),
   ]);
@@ -247,8 +266,6 @@ export async function getOrCreateIdentityKeys(): Promise<DeviceIdentityKeys> {
   const ecdsaPublicJwk = publicKeyToJwk(ecdsaPrivateBytes, ['verify']);
   const fingerprint = computePublicFingerprint(ecdhPublicJwk, ecdsaPublicJwk);
 
-  await SecureStore.setItemAsync(KEYSTORE_KEYS.fingerprint, fingerprint, KEYSTORE_OPTIONS);
-
   cachedIdentity = {
     ecdhPrivateBytes,
     ecdsaPrivateBytes,
@@ -261,17 +278,12 @@ export async function getOrCreateIdentityKeys(): Promise<DeviceIdentityKeys> {
   return cachedIdentity;
 }
 
-/**
- * Derives the exact 256-bit AES-GCM conversation key matching Web Crypto:
- * ECDH(P-256) x-coordinate -> HKDF-SHA256(salt="cove-e2ee-salt:<convId>", info="cove-message-key-v1").
- */
 export function derivePairSharedKey(
   myEcdhPrivateBytes: Uint8Array,
   peerEcdhPublicJwk: EcPublicJwk,
   conversationId: string,
 ): Uint8Array {
   const peerPub = jwkToUncompressedPublic(peerEcdhPublicJwk);
-  // getSharedSecret returns 33-byte compressed point; Web Crypto deriveBits uses raw 32-byte x-coordinate.
   const sharedPoint = p256.getSharedSecret(myEcdhPrivateBytes, peerPub, true);
   const sharedX = sharedPoint.slice(1, 33);
   return hkdf(
@@ -281,6 +293,36 @@ export function derivePairSharedKey(
     utf8ToBytes('cove-message-key-v1'),
     32,
   );
+}
+
+/**
+ * Encrypts binary media bytes using a fresh random 256-bit DEK and 96-bit IV (AES-256-GCM).
+ */
+export async function encryptMediaBytes(plainBytes: Uint8Array): Promise<{
+  ciphertextBytes: Uint8Array;
+  mediaKeyB64: string;
+  mediaIvB64: string;
+}> {
+  const key = await Crypto.getRandomBytesAsync(32);
+  const iv = await Crypto.getRandomBytesAsync(12);
+  const cipher = gcm(key, iv);
+  const ciphertextBytes = cipher.encrypt(plainBytes);
+  return {
+    ciphertextBytes,
+    mediaKeyB64: bytesToBase64(key),
+    mediaIvB64: bytesToBase64(iv),
+  };
+}
+
+export function decryptMediaBytes(
+  ciphertextBytes: Uint8Array,
+  mediaKeyB64: string,
+  mediaIvB64: string,
+): Uint8Array {
+  const key = base64ToBytes(mediaKeyB64);
+  const iv = base64ToBytes(mediaIvB64);
+  const cipher = gcm(key, iv);
+  return cipher.decrypt(ciphertextBytes);
 }
 
 function envelopeSignBytes(env: {
@@ -331,7 +373,6 @@ export async function encryptAndSignEnvelope<T>(params: {
       kind: params.kind,
     }),
   );
-  // Web Crypto ECDSA produces IEEE P1363 compact 64-byte signature (r || s)
   const extraEntropy = await Crypto.getRandomBytesAsync(32);
   const sig = p256.sign(msgHash, params.myEcdsaPrivateBytes, {
     lowS: false,

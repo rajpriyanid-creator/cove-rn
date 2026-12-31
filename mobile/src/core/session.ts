@@ -1,6 +1,6 @@
 /**
- * Coordinates automatic E2EE device registration, peer key persistence,
- * encrypted message send/receive, delivery receipts, and live WebRTC signalling.
+ * Coordinates automatic E2EE device registration (including Render restart recovery),
+ * encrypted media upload/download, message send/receive, offline queue flush, and receipts.
  */
 import {
   computePairSafetyCode,
@@ -10,17 +10,21 @@ import {
   EcPublicJwk,
   encryptAndSignEnvelope,
   EncryptedEnvelope,
+  EncryptedMediaRef,
   getOrCreateIdentityKeys,
   MessagePayload,
   ReceiptPayload,
 } from './crypto';
+import { downloadAndDecryptMedia, uploadEncryptedMedia } from './media';
 import { normalizeServerUrl, PeerResponse, relayClient } from './relay';
 import {
   generateId,
   getPrimaryPeer,
+  listPendingOutgoingMessages,
   loadProfile,
   LocalProfile,
   PairedPeer,
+  saveMediaItem,
   saveMessage,
   saveProfileField,
   StoredMessage,
@@ -29,33 +33,43 @@ import {
 } from './storage';
 
 let registrationPromise: Promise<LocalProfile> | null = null;
+let reauthInFlight = false;
 
 /**
- * Ensures this device has real P-256 identity keys and, when a relay URL is set,
- * automatically registers with the relay and opens the authenticated WebSocket.
+ * Ensures device identity keys exist, auto-registers on the relay (clearing stale
+ * tokens if the server URL changed or `forceRegister` is requested), and connects WS.
  */
-export async function ensureRelaySession(serverUrlOverride?: string): Promise<LocalProfile> {
+export async function ensureRelaySession(
+  serverUrlOverride?: string,
+  forceRegister = false,
+): Promise<LocalProfile> {
   if (registrationPromise) return registrationPromise;
 
   registrationPromise = (async () => {
     const profile = await loadProfile();
     const identity = await getOrCreateIdentityKeys();
 
-    // Keep stored fingerprint synchronized with real P-256 keypair
     if (profile.fingerprint !== identity.publicKeys.fingerprint) {
       await saveProfileField('fingerprint', identity.publicKeys.fingerprint);
       profile.fingerprint = identity.publicKeys.fingerprint;
     }
 
+    const prevUrl = normalizeServerUrl(profile.serverUrl);
     const targetUrl = normalizeServerUrl(serverUrlOverride ?? profile.serverUrl);
-    if (serverUrlOverride !== undefined) {
+
+    if (serverUrlOverride !== undefined && targetUrl !== prevUrl) {
       await saveProfileField('serverUrl', targetUrl);
+      await saveProfileField('authToken', '');
       profile.serverUrl = targetUrl;
+      profile.authToken = '';
     }
 
-    if (!targetUrl) {
-      return profile;
+    if (forceRegister) {
+      await saveProfileField('authToken', '');
+      profile.authToken = '';
     }
+
+    if (!targetUrl) return profile;
 
     relayClient.configure({
       serverUrl: targetUrl,
@@ -87,8 +101,20 @@ export async function ensureRelaySession(serverUrlOverride?: string): Promise<Lo
 }
 
 /**
- * Saves a paired peer with its real P-256 public keys and deterministic conversationId.
+ * Called automatically when the relay rejects a stale bearer token (e.g. after a restart).
  */
+export async function recoverFromAuthError(): Promise<void> {
+  if (reauthInFlight) return;
+  reauthInFlight = true;
+  try {
+    await ensureRelaySession(undefined, true);
+  } catch {
+    // Will retry naturally on next user action / foreground
+  } finally {
+    reauthInFlight = false;
+  }
+}
+
 export async function persistPairedPeer(
   myProfile: LocalProfile,
   remotePeer: PeerResponse,
@@ -133,12 +159,26 @@ export async function sendEncryptedMessage(
   peer: PairedPeer,
   msg: StoredMessage,
   type: MessagePayload['type'] = 'text',
-  mediaKind?: 'photo' | 'video',
+  mediaKind?: 'photo' | 'video' | 'audio',
 ): Promise<'sent' | 'pending'> {
   const profile = await loadProfile();
   const keys = parsePeerKeys(peer);
   if (!keys || !relayClient.isRegistered) {
     return 'pending';
+  }
+
+  let mediaRef: EncryptedMediaRef | undefined;
+  if (msg.mediaId && mediaKind) {
+    const mimeType =
+      mediaKind === 'video' ? 'video/mp4' : mediaKind === 'audio' ? 'audio/m4a' : 'image/jpeg';
+    mediaRef = await uploadEncryptedMedia({
+      blobId: await generateId('blob'),
+      localUri: msg.mediaId,
+      recipientDeviceId: peer.deviceId,
+      mediaKind,
+      mimeType,
+      title: msg.text,
+    });
   }
 
   const identity = await getOrCreateIdentityKeys();
@@ -151,6 +191,7 @@ export async function sendEncryptedMessage(
     replyToId: msg.replyToId,
     replyPreview: msg.replyPreview,
     mediaKind,
+    media: mediaRef,
   };
 
   const envelope = await encryptAndSignEnvelope({
@@ -194,13 +235,10 @@ export async function sendReadReceipt(peer: PairedPeer, messageIds: string[]): P
   await relayClient.sendEnvelope(envelope).catch(() => {});
 }
 
-/**
- * Verifies ECDSA signature, decrypts AES-256-GCM envelope, persists to SQLCipher,
- * and ACKs the relay so ciphertext is immediately deleted from the server.
- */
 export async function processIncomingEnvelope(envelope: EncryptedEnvelope): Promise<StoredMessage | null> {
-  const peer = await getPrimaryPeer();
+  const [profile, peer] = await Promise.all([loadProfile(), getPrimaryPeer()]);
   if (!peer || peer.deviceId !== envelope.senderDeviceId) return null;
+  if (envelope.recipientDeviceId !== profile.deviceId) return null;
 
   const keys = parsePeerKeys(peer);
   if (!keys) return null;
@@ -231,6 +269,36 @@ export async function processIncomingEnvelope(envelope: EncryptedEnvelope): Prom
       sharedKey,
       peerEcdsaPublicJwk: keys.ecdsa,
     });
+
+    let localMediaUri: string | null = null;
+    const mediaKind = payload.media?.mediaKind ?? payload.mediaKind ?? null;
+
+    if (payload.media?.blobId) {
+      try {
+        const localId = await generateId('media');
+        const downloaded = await downloadAndDecryptMedia({
+          localId,
+          media: payload.media,
+        });
+        localMediaUri = downloaded.uri;
+        await saveMediaItem({
+          id: localId,
+          kind: payload.media.mediaKind,
+          uri: downloaded.uri,
+          title: payload.media.title || `${payload.media.mediaKind === 'video' ? 'Video' : 'Photo'} Snap`,
+          mimeType: payload.media.mimeType,
+          sizeBytes: downloaded.sizeBytes,
+          saved: false,
+          favourite: false,
+          source: 'snap',
+          direction: 'received',
+          createdAt: envelope.sentAt,
+        });
+      } catch {
+        // Keep message text fallback if blob already expired/missing
+      }
+    }
+
     const stored: StoredMessage = {
       id: envelope.id,
       peerId: envelope.senderDeviceId,
@@ -239,7 +307,8 @@ export async function processIncomingEnvelope(envelope: EncryptedEnvelope): Prom
       text: payload.text,
       replyToId: payload.replyToId ?? null,
       replyPreview: payload.replyPreview ?? null,
-      mediaId: null,
+      mediaId: localMediaUri,
+      mediaKind,
       status: 'delivered',
       createdAt: envelope.sentAt,
     };
@@ -252,17 +321,40 @@ export async function processIncomingEnvelope(envelope: EncryptedEnvelope): Prom
   return null;
 }
 
+/**
+ * Pulls incoming queued envelopes AND retries outgoing pending messages on reconnect.
+ */
 export async function syncPendingEnvelopes(): Promise<number> {
   if (!relayClient.isRegistered) return 0;
+  let count = 0;
+
   try {
     const pending = await relayClient.fetchPendingEnvelopes();
-    let count = 0;
     for (const env of pending) {
       const saved = await processIncomingEnvelope(env).catch(() => null);
       if (saved) count++;
     }
-    return count;
   } catch {
-    return 0;
+    // Ignore transient fetch failure
   }
+
+  try {
+    const peer = await getPrimaryPeer();
+    if (peer) {
+      const outgoing = await listPendingOutgoingMessages(peer.deviceId);
+      for (const msg of outgoing) {
+        const status = await sendEncryptedMessage(
+          peer,
+          msg,
+          msg.mediaId ? 'snap' : 'text',
+          msg.mediaKind ?? undefined,
+        ).catch(() => 'pending' as const);
+        if (status === 'sent') count++;
+      }
+    }
+  } catch {
+    // Retry on next reconnect
+  }
+
+  return count;
 }

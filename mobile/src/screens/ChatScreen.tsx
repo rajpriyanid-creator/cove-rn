@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
+  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -20,12 +21,15 @@ import {
   KeyRound,
   Lock,
   Phone,
+  Play,
+  RotateCw,
   Send,
   Server,
   ShieldCheck,
   Video,
   X,
 } from 'lucide-react-native';
+import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
 import {
   ensureRelaySession,
@@ -34,10 +38,12 @@ import {
   sendReadReceipt,
 } from '../core/session';
 import {
+  AppSettings,
   generateId,
   getPrimaryPeer,
   listMessages,
   loadProfile,
+  loadSettings,
   LocalProfile,
   PairedPeer,
   saveMessage,
@@ -46,12 +52,22 @@ import {
 import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
 
+type ChatFilter = 'all' | 'sent' | 'received' | 'media';
+
+const CHAT_FILTERS: { key: ChatFilter; label: string }[] = [
+  { key: 'all', label: 'ALL' },
+  { key: 'sent', label: 'SENT' },
+  { key: 'received', label: 'RECEIVED' },
+  { key: 'media', label: 'MEDIA' },
+];
+
 interface ChatScreenProps {
   onOpenSnap?: () => void;
   pendingSnap?: { uri: string; kind: 'photo' | 'video' } | null;
   onConsumePendingSnap?: () => void;
   profileVersion?: number;
   refreshToken?: number;
+  onPeerChanged?: (peer: PairedPeer | null) => void;
 }
 
 export function ChatScreen({
@@ -60,15 +76,25 @@ export function ChatScreen({
   onConsumePendingSnap,
   profileVersion = 0,
   refreshToken = 0,
+  onPeerChanged,
 }: ChatScreenProps) {
   const insets = useSafeAreaInsets();
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftInitRef = useRef(false);
+  const [hydrated, setHydrated] = useState(false);
   const [profile, setProfile] = useState<LocalProfile | null>(null);
+  const [settings, setSettings] = useState<AppSettings>({
+    screenshotProtection: true,
+    readReceipts: true,
+    typingIndicator: true,
+  });
   const [peer, setPeer] = useState<PairedPeer | null>(null);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
+  const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
   const [draft, setDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<StoredMessage | null>(null);
+  const [viewerMedia, setViewerMedia] = useState<ViewerMediaPayload | null>(null);
   const [relayState, setRelayState] = useState<RelayConnectionState>(relayClient.connectionState);
   const [peerOnline, setPeerOnline] = useState(false);
   const [peerTyping, setPeerTyping] = useState(false);
@@ -76,7 +102,6 @@ export function ChatScreen({
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
   const [isPairingBusy, setIsPairingBusy] = useState(false);
 
-  // Inline server connection modal (eliminates dead-end "Relay setup required" alerts)
   const [serverModalVisible, setServerModalVisible] = useState(false);
   const [serverUrlDraft, setServerUrlDraft] = useState('');
   const [serverSaving, setServerSaving] = useState(false);
@@ -84,31 +109,57 @@ export function ChatScreen({
   const [pendingAction, setPendingAction] = useState<'invite' | 'accept' | null>(null);
 
   const hydrate = useCallback(async () => {
-    const [p, primaryPeer] = await Promise.all([loadProfile(), getPrimaryPeer()]);
+    const [p, primaryPeer, s] = await Promise.all([
+      loadProfile(),
+      getPrimaryPeer(),
+      loadSettings(),
+    ]);
     setProfile(p);
-    setServerUrlDraft(p.serverUrl);
+    setSettings(s);
+    if (!draftInitRef.current) {
+      setServerUrlDraft(p.serverUrl);
+      draftInitRef.current = true;
+    }
     setPeer(primaryPeer);
+    onPeerChanged?.(primaryPeer);
     if (primaryPeer) {
       const list = await listMessages(primaryPeer.deviceId);
       setMessages(list);
-      const unreadIds = list
-        .filter((m) => m.direction === 'received' && m.status !== 'read')
-        .map((m) => m.id);
-      if (unreadIds.length > 0 && relayClient.isRegistered) {
-        sendReadReceipt(primaryPeer, unreadIds).catch(() => {});
+      if (s.readReceipts && relayClient.isRegistered) {
+        const unreadIds = list
+          .filter((m) => m.direction === 'received' && m.status !== 'read')
+          .map((m) => m.id);
+        if (unreadIds.length > 0) {
+          sendReadReceipt(primaryPeer, unreadIds).catch(() => {});
+        }
       }
     } else {
       setMessages([]);
+      setPeerOnline(false);
+      setPeerTyping(false);
     }
-  }, []);
+    setHydrated(true);
+  }, [onPeerChanged]);
 
   useEffect(() => {
     hydrate();
   }, [hydrate, profileVersion, refreshToken]);
 
   useEffect(() => {
+    return () => {
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     const unsub = relayClient.subscribe({
-      onStateChange: setRelayState,
+      onStateChange: (state) => {
+        setRelayState(state);
+        if (state === 'disconnected') {
+          setPeerOnline(false);
+          setPeerTyping(false);
+        }
+      },
       onPresence: (deviceId, online) => {
         if (peer && deviceId === peer.deviceId) setPeerOnline(online);
       },
@@ -119,36 +170,57 @@ export function ChatScreen({
         const p = profile ?? (await loadProfile());
         const saved = await persistPairedPeer(p, remotePeer, conversationId);
         setPeer(saved);
+        onPeerChanged?.(saved);
         setGeneratedCode(null);
       },
     });
     return unsub;
-  }, [peer, profile]);
+  }, [peer, profile, onPeerChanged]);
 
+  // Handle Snap sent from camera tab (uploads encrypted blob & renders immediately!)
   useEffect(() => {
-    if (!pendingSnap || !profile || !peer) return;
+    if (!pendingSnap || !hydrated) return;
+    if (!profile || !peer) {
+      onConsumePendingSnap?.();
+      Alert.alert('Pair a device first', 'Pair with your contact to send Snaps. Your capture is saved in Vault.');
+      return;
+    }
+
     (async () => {
       const msg: StoredMessage = {
         id: await generateId('msg'),
         peerId: peer.deviceId,
         senderId: profile.deviceId,
         direction: 'sent',
-        text: pendingSnap.kind === 'video' ? '[Video Snap]' : '[Photo Snap]',
+        text: pendingSnap.kind === 'video' ? 'Video Snap' : 'Photo Snap',
         replyToId: null,
         replyPreview: null,
         mediaId: pendingSnap.uri,
+        mediaKind: pendingSnap.kind,
         status: 'pending',
         createdAt: Date.now(),
       };
       await saveMessage(msg);
-      const status = await sendEncryptedMessage(peer, msg, 'snap', pendingSnap.kind).catch(() => 'pending' as const);
-      setMessages(await listMessages(peer.deviceId));
+      setMessages((prev) => [...prev, msg]);
       onConsumePendingSnap?.();
-      if (status === 'sent') {
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+
+      try {
+        const status = await sendEncryptedMessage(peer, msg, 'snap', pendingSnap.kind);
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
+      } catch (err) {
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
+        Alert.alert('Snap upload failed', err instanceof Error ? err.message : 'Will retry when connected');
       }
     })();
-  }, [pendingSnap, profile, peer, onConsumePendingSnap]);
+  }, [pendingSnap, hydrated, profile, peer, onConsumePendingSnap]);
+
+  const filteredMessages = useMemo(() => {
+    if (chatFilter === 'all') return messages;
+    if (chatFilter === 'sent') return messages.filter((m) => m.direction === 'sent');
+    if (chatFilter === 'received') return messages.filter((m) => m.direction === 'received');
+    return messages.filter((m) => Boolean(m.mediaId || m.mediaKind));
+  }, [messages, chatFilter]);
 
   const runInvite = useCallback(async () => {
     setIsPairingBusy(true);
@@ -157,7 +229,7 @@ export function ChatScreen({
       setProfile(p);
       const invite = await relayClient.createInvite();
       setGeneratedCode(invite.code);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } catch (err) {
       Alert.alert('Could not create code', err instanceof Error ? err.message : 'Connection error');
     } finally {
@@ -178,16 +250,18 @@ export function ChatScreen({
       const res = await relayClient.acceptInvite(clean);
       const saved = await persistPairedPeer(p, res.peer, res.conversationId);
       setPeer(saved);
+      onPeerChanged?.(saved);
       setPairCodeInput('');
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } catch (err) {
       Alert.alert('Pairing failed', err instanceof Error ? err.message : 'Connection error');
     } finally {
       setIsPairingBusy(false);
     }
-  }, [pairCodeInput]);
+  }, [pairCodeInput, onPeerChanged]);
 
   const handleGenerateInvite = async () => {
+    if (!hydrated) return;
     if (!profile?.serverUrl) {
       setPendingAction('invite');
       setServerError(null);
@@ -198,6 +272,7 @@ export function ChatScreen({
   };
 
   const handleAcceptInvite = async () => {
+    if (!hydrated) return;
     if (pairCodeInput.trim().length < 4) {
       Alert.alert('Enter pairing code', 'Enter the invite code shared by your contact.');
       return;
@@ -223,7 +298,7 @@ export function ChatScreen({
       const updated = await ensureRelaySession(clean);
       setProfile(updated);
       setServerModalVisible(false);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       const next = pendingAction;
       setPendingAction(null);
       if (next === 'invite') await runInvite();
@@ -237,7 +312,7 @@ export function ChatScreen({
 
   const handleDraftChange = (val: string) => {
     setDraft(val);
-    if (peer?.conversationId && relayState === 'connected') {
+    if (settings.typingIndicator && peer?.conversationId && relayState === 'connected') {
       relayClient.sendTyping(peer.deviceId, peer.conversationId, val.length > 0);
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       typingTimerRef.current = setTimeout(() => {
@@ -252,7 +327,7 @@ export function ChatScreen({
     const text = draft.trim();
     if (!text || !profile || !peer) return;
 
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     const msg: StoredMessage = {
       id: await generateId('msg'),
       peerId: peer.deviceId,
@@ -262,28 +337,49 @@ export function ChatScreen({
       replyToId: replyTarget?.id ?? null,
       replyPreview: replyTarget?.text.slice(0, 60) ?? null,
       mediaId: null,
+      mediaKind: null,
       status: 'pending',
       createdAt: Date.now(),
     };
 
     setDraft('');
     setReplyTarget(null);
-    if (peer.conversationId) {
+    if (settings.typingIndicator && peer.conversationId) {
       relayClient.sendTyping(peer.deviceId, peer.conversationId, false);
     }
     await saveMessage(msg);
     setMessages((prev) => [...prev, msg]);
     requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
 
-    const nextStatus = await sendEncryptedMessage(peer, msg).catch(() => 'pending' as const);
-    if (nextStatus !== msg.status) {
+    try {
+      const nextStatus = await sendEncryptedMessage(peer, msg);
       setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: nextStatus } : m)));
+    } catch {
+      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
     }
-  }, [draft, profile, peer, replyTarget]);
+  }, [draft, profile, peer, replyTarget, settings.typingIndicator]);
+
+  const handleRetryMessage = useCallback(
+    async (item: StoredMessage) => {
+      if (!peer) return;
+      try {
+        const status = await sendEncryptedMessage(
+          peer,
+          item,
+          item.mediaId ? 'snap' : 'text',
+          item.mediaKind ?? undefined,
+        );
+        setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status } : m)));
+      } catch (err) {
+        Alert.alert('Retry failed', err instanceof Error ? err.message : 'Check server connection');
+      }
+    },
+    [peer],
+  );
 
   const handleCall = async (kind: 'audio' | 'video') => {
     if (!peer) return;
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
       await webrtcCallManager.startOutgoingCall({
         peerId: peer.deviceId,
@@ -295,49 +391,110 @@ export function ChatScreen({
     }
   };
 
-  const renderMessage = useCallback(({ item }: { item: StoredMessage }) => {
-    const isSent = item.direction === 'sent';
-    return (
-      <Pressable
-        onLongPress={() => {
-          Haptics.selectionAsync();
-          setReplyTarget(item);
-        }}
-        style={[styles.bubbleRow, isSent ? styles.rowEnd : styles.rowStart]}
-      >
-        <View style={[styles.bubble, isSent ? styles.bubbleSent : styles.bubbleReceived]}>
-          {item.replyPreview && (
-            <View style={styles.replyQuote}>
-              <Text style={styles.replyQuoteText} numberOfLines={1}>
-                {item.replyPreview}
-              </Text>
-            </View>
-          )}
-          <Text style={styles.msgText}>{item.text}</Text>
-          <View style={styles.msgFooter}>
-            <Text style={styles.msgTime}>
-              {new Date(item.createdAt).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-              })}
-            </Text>
-            {isSent &&
-              (item.status === 'read' || item.status === 'delivered' ? (
-                <CheckCheck
-                  size={12}
-                  color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
-                />
-              ) : (
-                <Check size={12} color={item.status === 'sent' ? colors.textSecondary : colors.textMuted} />
-              ))}
-          </View>
-        </View>
-      </Pressable>
-    );
-  }, []);
+  const renderMessage = useCallback(
+    ({ item }: { item: StoredMessage }) => {
+      const isSent = item.direction === 'sent';
+      const hasMedia = Boolean(item.mediaId);
+      const isVideo = item.mediaKind === 'video';
 
-  const statusColor =
-    peerOnline || relayState === 'connected'
+      return (
+        <Pressable
+          onLongPress={() => {
+            Haptics.selectionAsync().catch(() => {});
+            setReplyTarget(item);
+          }}
+          style={[styles.bubbleRow, isSent ? styles.rowEnd : styles.rowStart]}
+        >
+          <View
+            style={[
+              styles.bubble,
+              isSent ? styles.bubbleSent : styles.bubbleReceived,
+              hasMedia && styles.mediaBubble,
+            ]}
+          >
+            {item.replyPreview && (
+              <View style={styles.replyQuote}>
+                <Text style={styles.replyQuoteText} numberOfLines={1}>
+                  {item.replyPreview}
+                </Text>
+              </View>
+            )}
+
+            {hasMedia && item.mediaId ? (
+              <Pressable
+                onPress={() =>
+                  setViewerMedia({
+                    uri: item.mediaId as string,
+                    kind: isVideo ? 'video' : 'photo',
+                    title: item.text || (isVideo ? 'Video Snap' : 'Photo Snap'),
+                  })
+                }
+                style={styles.mediaPreviewBox}
+              >
+                {isVideo ? (
+                  <View style={styles.videoTile}>
+                    <View style={styles.playCircle}>
+                      <Play size={22} color={colors.accentText} fill={colors.accentText} />
+                    </View>
+                    <Text style={styles.videoLabel}>Tap to play video</Text>
+                  </View>
+                ) : (
+                  <Image
+                    source={{ uri: item.mediaId }}
+                    style={styles.photoThumb}
+                    resizeMode="cover"
+                  />
+                )}
+              </Pressable>
+            ) : (
+              <Text style={styles.msgText}>{item.text}</Text>
+            )}
+
+            <View style={styles.msgFooter}>
+              {isSent && (item.status === 'failed' || item.status === 'pending') && (
+                <Pressable onPress={() => handleRetryMessage(item)} style={styles.retryBtn}>
+                  <RotateCw size={11} color={item.status === 'failed' ? colors.danger : colors.textMuted} />
+                </Pressable>
+              )}
+              <Text style={styles.msgTime}>
+                {new Date(item.createdAt).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </Text>
+              {isSent &&
+                (item.status === 'read' || item.status === 'delivered' ? (
+                  <CheckCheck
+                    size={12}
+                    color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
+                  />
+                ) : (
+                  <Check
+                    size={12}
+                    color={
+                      item.status === 'sent'
+                        ? colors.textSecondary
+                        : item.status === 'failed'
+                          ? colors.danger
+                          : colors.textMuted
+                    }
+                  />
+                ))}
+            </View>
+          </View>
+        </Pressable>
+      );
+    },
+    [handleRetryMessage],
+  );
+
+  const statusColor = peer
+    ? peerOnline
+      ? colors.success
+      : relayState === 'connected'
+        ? colors.warning
+        : colors.textMuted
+    : relayState === 'connected'
       ? colors.success
       : relayState === 'connecting'
         ? colors.warning
@@ -350,10 +507,10 @@ export function ChatScreen({
         ? 'Online · Encrypted'
         : relayState === 'connected'
           ? 'Encrypted · Connected'
-          : 'Encrypted'
+          : 'Offline'
       : relayState === 'connected'
         ? 'Ready to pair'
-        : 'Private 1:1 messenger';
+        : 'Connecting...';
 
   return (
     <KeyboardAvoidingView
@@ -411,7 +568,7 @@ export function ChatScreen({
 
             {generatedCode && (
               <View style={styles.codeBox}>
-                <Text style={styles.codeLabel}>INVITE CODE</Text>
+                <Text style={styles.codeLabel}>INVITE CODE (15 MIN)</Text>
                 <Text style={styles.codeValue}>{generatedCode}</Text>
               </View>
             )}
@@ -449,21 +606,52 @@ export function ChatScreen({
         </View>
       ) : (
         <>
+          <View style={styles.filterBar}>
+            {CHAT_FILTERS.map((f) => {
+              const active = chatFilter === f.key;
+              return (
+                <Pressable
+                  key={f.key}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setChatFilter(f.key);
+                  }}
+                  style={[styles.filterChip, active && styles.filterChipActive]}
+                >
+                  <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                    {f.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
           <FlatList
             ref={listRef}
-            data={messages}
+            data={filteredMessages}
             keyExtractor={(item) => item.id}
             renderItem={renderMessage}
             removeClippedSubviews
             initialNumToRender={20}
             maxToRenderPerBatch={15}
             windowSize={9}
-            contentContainerStyle={messages.length === 0 ? styles.emptyChatWrap : styles.chatList}
+            onContentSizeChange={() => {
+              if (chatFilter === 'all' && filteredMessages.length > 0) {
+                listRef.current?.scrollToEnd({ animated: false });
+              }
+            }}
+            contentContainerStyle={
+              filteredMessages.length === 0 ? styles.emptyChatWrap : styles.chatList
+            }
             ListEmptyComponent={
               <View style={styles.emptyChatCard}>
-                <Text style={styles.emptyChatTitle}>End-to-end encrypted</Text>
+                <Text style={styles.emptyChatTitle}>
+                  {chatFilter === 'all' ? 'End-to-end encrypted' : 'No matching messages'}
+                </Text>
                 <Text style={styles.emptyChatSub}>
-                  Messages and calls are secured directly between your devices.
+                  {chatFilter === 'all'
+                    ? 'Messages, snaps, and calls are secured directly between your devices.'
+                    : `No ${chatFilter} items yet.`}
                 </Text>
               </View>
             }
@@ -515,6 +703,8 @@ export function ChatScreen({
         </>
       )}
 
+      <MediaViewerModal media={viewerMedia} onClose={() => setViewerMedia(null)} />
+
       <Modal
         visible={serverModalVisible}
         transparent
@@ -538,7 +728,7 @@ export function ChatScreen({
             <TextInput
               value={serverUrlDraft}
               onChangeText={setServerUrlDraft}
-              placeholder="https://your-relay.onrender.com"
+              placeholder="https://cove-rn.onrender.com"
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -643,6 +833,36 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: colors.textPrimary,
     letterSpacing: 0.4,
+  },
+  filterBar: {
+    flexDirection: 'row',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    backgroundColor: colors.bgSecondary,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  filterChip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 5,
+    borderRadius: radius.xs,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  filterChipActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  filterChipText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    color: colors.textSecondary,
+  },
+  filterChipTextActive: {
+    color: colors.accentText,
   },
   pairContainer: {
     flex: 1,
@@ -803,6 +1023,9 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.sm,
     borderWidth: 1,
   },
+  mediaBubble: {
+    padding: 6,
+  },
   bubbleSent: {
     backgroundColor: colors.cardElevated,
     borderColor: colors.borderStrong,
@@ -810,6 +1033,40 @@ const styles = StyleSheet.create({
   bubbleReceived: {
     backgroundColor: colors.bgSecondary,
     borderColor: colors.border,
+  },
+  mediaPreviewBox: {
+    borderRadius: radius.sm,
+    overflow: 'hidden',
+    backgroundColor: colors.bgPrimary,
+  },
+  photoThumb: {
+    width: 210,
+    height: 240,
+    borderRadius: radius.sm,
+  },
+  videoTile: {
+    width: 210,
+    height: 160,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.sm,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.sm,
+  },
+  playCircle: {
+    width: 48,
+    height: 48,
+    borderRadius: radius.full,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  videoLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textSecondary,
   },
   replyQuote: {
     borderLeftWidth: 2,
@@ -832,6 +1089,10 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
     gap: 4,
     marginTop: 4,
+    paddingHorizontal: 2,
+  },
+  retryBtn: {
+    padding: 2,
   },
   msgTime: {
     fontSize: 10,

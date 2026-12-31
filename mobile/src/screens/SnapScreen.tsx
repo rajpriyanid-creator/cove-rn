@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Image,
@@ -7,8 +7,16 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CameraType, CameraView, FlashMode, useCameraPermissions } from 'expo-camera';
+import {
+  CameraType,
+  CameraView,
+  FlashMode,
+  useCameraPermissions,
+  useMicrophonePermissions,
+} from 'expo-camera';
+import { useVideoPlayer, VideoView } from 'expo-video';
 import * as Haptics from 'expo-haptics';
 import {
   Camera,
@@ -19,8 +27,8 @@ import {
   Save,
   Send,
   Square,
-  Video,
 } from 'lucide-react-native';
+import { persistMediaToVault } from '../core/media';
 import { generateId, saveMediaItem } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
 
@@ -29,21 +37,57 @@ interface SnapScreenProps {
   onSendToChat?: (uri: string, kind: 'photo' | 'video') => void;
 }
 
+function RecordedVideoPreview({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri, (p) => {
+    p.loop = true;
+    p.play();
+  });
+  return <VideoView player={player} style={styles.previewMedia} nativeControls contentFit="cover" />;
+}
+
+function formatRecTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
 export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
   const cameraRef = useRef<CameraView | null>(null);
-  const [permission, requestPermission] = useCameraPermissions();
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [camPerm, requestCamPerm] = useCameraPermissions();
+  const [micPerm, requestMicPerm] = useMicrophonePermissions();
   const [facing, setFacing] = useState<CameraType>('back');
   const [flash, setFlash] = useState<FlashMode>('off');
   const [mode, setMode] = useState<'picture' | 'video'>('picture');
   const [isRecording, setIsRecording] = useState(false);
+  const [recSec, setRecSec] = useState(0);
   const [captured, setCaptured] = useState<{ uri: string; kind: 'photo' | 'video' } | null>(null);
 
-  if (!permission) {
-    return <View style={styles.container} />;
-  }
+  useEffect(() => {
+    if (!isFocused && isRecording) {
+      cameraRef.current?.stopRecording();
+      setIsRecording(false);
+    }
+  }, [isFocused, isRecording]);
 
-  if (!permission.granted) {
+  useEffect(() => {
+    if (isRecording) {
+      setRecSec(0);
+      recTimerRef.current = setInterval(() => setRecSec((s) => s + 1), 1000);
+    } else if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    return () => {
+      if (recTimerRef.current) clearInterval(recTimerRef.current);
+    };
+  }, [isRecording]);
+
+  if (!camPerm) return <View style={styles.container} />;
+
+  if (!camPerm.granted) {
     return (
       <View style={[styles.permissionWrap, { paddingTop: insets.top }]}>
         <View style={styles.permissionCard}>
@@ -55,7 +99,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
             Allow camera access to capture private photos and videos directly inside Cove.
           </Text>
           <Pressable
-            onPress={requestPermission}
+            onPress={requestCamPerm}
             style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed]}
           >
             <Text style={styles.primaryBtnText}>Enable Camera</Text>
@@ -66,23 +110,26 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
   }
 
   const toggleFacing = () => {
-    Haptics.selectionAsync();
+    if (isRecording) return;
+    Haptics.selectionAsync().catch(() => {});
     setFacing((prev) => (prev === 'back' ? 'front' : 'back'));
   };
 
   const toggleFlash = () => {
-    Haptics.selectionAsync();
+    Haptics.selectionAsync().catch(() => {});
     setFlash((prev) => (prev === 'off' ? 'on' : 'off'));
   };
 
   const handleCapture = async () => {
     if (!cameraRef.current) return;
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
 
     if (mode === 'picture') {
-      const photo = await cameraRef.current.takePictureAsync({ quality: 0.85 });
-      if (photo?.uri) {
-        setCaptured({ uri: photo.uri, kind: 'photo' });
+      try {
+        const photo = await cameraRef.current.takePictureAsync({ quality: 0.72 });
+        if (photo?.uri) setCaptured({ uri: photo.uri, kind: 'photo' });
+      } catch (err) {
+        Alert.alert('Camera error', err instanceof Error ? err.message : 'Could not take photo.');
       }
       return;
     }
@@ -93,55 +140,60 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       return;
     }
 
+    if (!micPerm?.granted) {
+      const req = await requestMicPerm();
+      if (!req.granted) {
+        Alert.alert('Microphone needed', 'Allow microphone access to record video with audio.');
+        return;
+      }
+    }
+
     try {
       setIsRecording(true);
-      const video = await cameraRef.current.recordAsync({ maxDuration: 60 });
+      const video = await cameraRef.current.recordAsync({ maxDuration: 45 });
       setIsRecording(false);
-      if (video?.uri) {
-        setCaptured({ uri: video.uri, kind: 'video' });
-      }
-    } catch {
+      if (video?.uri) setCaptured({ uri: video.uri, kind: 'video' });
+    } catch (err) {
       setIsRecording(false);
+      Alert.alert('Recording error', err instanceof Error ? err.message : 'Could not record video.');
     }
   };
 
-  const handleSave = async () => {
-    if (!captured) return;
+  const persistCapture = async (saved: boolean, direction: 'local' | 'sent') => {
+    if (!captured) return null;
+    const id = await generateId('media');
+    const mimeType = captured.kind === 'photo' ? 'image/jpeg' : 'video/mp4';
+    const stored = await persistMediaToVault(captured.uri, id, captured.kind, mimeType);
     await saveMediaItem({
-      id: await generateId('media'),
+      id,
       kind: captured.kind,
-      uri: captured.uri,
+      uri: stored.uri,
       title: `Snap ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-      mimeType: captured.kind === 'photo' ? 'image/jpeg' : 'video/mp4',
-      sizeBytes: 0,
-      saved: true,
+      mimeType,
+      sizeBytes: stored.sizeBytes,
+      saved,
       favourite: false,
       source: 'snap',
+      direction,
       createdAt: Date.now(),
     });
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    return { uri: stored.uri, kind: captured.kind };
+  };
+
+  const handleSave = async () => {
+    const res = await persistCapture(true, 'local');
+    if (!res) return;
+    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     setCaptured(null);
     onSavedToVault?.();
     Alert.alert('Saved', 'Added to your Vault.');
   };
 
   const handleSend = async () => {
-    if (!captured) return;
-    await saveMediaItem({
-      id: await generateId('media'),
-      kind: captured.kind,
-      uri: captured.uri,
-      title: `Chat Snap ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-      mimeType: captured.kind === 'photo' ? 'image/jpeg' : 'video/mp4',
-      sizeBytes: 0,
-      saved: false,
-      favourite: false,
-      source: 'snap',
-      createdAt: Date.now(),
-    });
-    const current = captured;
+    const res = await persistCapture(false, 'sent');
+    if (!res) return;
     setCaptured(null);
-    onSendToChat?.(current.uri, current.kind);
+    onSendToChat?.(res.uri, res.kind);
   };
 
   if (captured) {
@@ -151,13 +203,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
           {captured.kind === 'photo' ? (
             <Image source={{ uri: captured.uri }} style={styles.previewMedia} resizeMode="cover" />
           ) : (
-            <View style={styles.videoPreviewPlaceholder}>
-              <Video size={38} color={colors.textPrimary} />
-              <Text style={styles.videoPreviewText}>Video recorded</Text>
-              <Text style={styles.videoUriText} numberOfLines={1}>
-                {captured.uri}
-              </Text>
-            </View>
+            <RecordedVideoPreview uri={captured.uri} />
           )}
         </View>
 
@@ -190,18 +236,33 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
 
   return (
     <View style={styles.container}>
-      <CameraView
-        ref={cameraRef}
-        style={StyleSheet.absoluteFill}
-        facing={facing}
-        flash={flash}
-        mode={mode}
-      />
+      {/* Unmount CameraView when leaving Snap tab so WebRTC video calls can acquire the camera */}
+      {isFocused ? (
+        <CameraView
+          ref={cameraRef}
+          style={StyleSheet.absoluteFill}
+          facing={facing}
+          flash={flash}
+          enableTorch={mode === 'video' && flash === 'on'}
+          mode={mode}
+        />
+      ) : (
+        <View style={styles.cameraPaused} />
+      )}
 
       <View style={[styles.topControls, { paddingTop: insets.top + spacing.sm }]}>
-        <View style={styles.badge}>
-          <Lock size={11} color={colors.textPrimary} />
-          <Text style={styles.badgeText}>PRIVATE CAMERA</Text>
+        <View style={[styles.badge, isRecording && styles.badgeRec]}>
+          {isRecording ? (
+            <>
+              <View style={styles.recDot} />
+              <Text style={styles.badgeText}>REC {formatRecTime(recSec)}</Text>
+            </>
+          ) : (
+            <>
+              <Lock size={11} color={colors.textPrimary} />
+              <Text style={styles.badgeText}>PRIVATE CAMERA</Text>
+            </>
+          )}
         </View>
         <View style={styles.topBtns}>
           <Pressable onPress={toggleFlash} style={[styles.roundBtn, flash === 'on' && styles.roundBtnActive]}>
@@ -210,7 +271,11 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
               color={flash === 'on' ? colors.accentText : colors.textPrimary}
             />
           </Pressable>
-          <Pressable onPress={toggleFacing} style={styles.roundBtn}>
+          <Pressable
+            onPress={toggleFacing}
+            disabled={isRecording}
+            style={[styles.roundBtn, isRecording && styles.disabledBtn]}
+          >
             <RefreshCw size={17} color={colors.textPrimary} />
           </Pressable>
         </View>
@@ -219,20 +284,18 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       <View style={[styles.bottomControls, { paddingBottom: spacing.xl }]}>
         <View style={styles.modeSwitcher}>
           <Pressable
+            disabled={isRecording}
             onPress={() => setMode('picture')}
             style={[styles.modeBtn, mode === 'picture' && styles.modeBtnActive]}
           >
-            <Text style={[styles.modeText, mode === 'picture' && styles.modeTextActive]}>
-              PHOTO
-            </Text>
+            <Text style={[styles.modeText, mode === 'picture' && styles.modeTextActive]}>PHOTO</Text>
           </Pressable>
           <Pressable
+            disabled={isRecording}
             onPress={() => setMode('video')}
             style={[styles.modeBtn, mode === 'video' && styles.modeBtnActive]}
           >
-            <Text style={[styles.modeText, mode === 'video' && styles.modeTextActive]}>
-              VIDEO
-            </Text>
+            <Text style={[styles.modeText, mode === 'video' && styles.modeTextActive]}>VIDEO</Text>
           </Pressable>
         </View>
 
@@ -241,12 +304,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
           style={({ pressed }) => [styles.shutterOuter, pressed && styles.pressed]}
           accessibilityLabel={mode === 'picture' ? 'Take photo' : 'Record video'}
         >
-          <View
-            style={[
-              styles.shutterInner,
-              isRecording && styles.shutterRecording,
-            ]}
-          >
+          <View style={[styles.shutterInner, isRecording && styles.shutterRecording]}>
             {isRecording && <Square size={20} color={colors.textPrimary} fill={colors.textPrimary} />}
           </View>
         </Pressable>
@@ -258,6 +316,10 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+    backgroundColor: colors.bgPrimary,
+  },
+  cameraPaused: {
+    ...StyleSheet.absoluteFillObject,
     backgroundColor: colors.bgPrimary,
   },
   permissionWrap: {
@@ -327,11 +389,21 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: radius.sm,
   },
+  badgeRec: {
+    borderColor: colors.danger,
+  },
+  recDot: {
+    width: 7,
+    height: 7,
+    borderRadius: radius.full,
+    backgroundColor: colors.danger,
+  },
   badgeText: {
     fontSize: 10,
     color: colors.textPrimary,
     fontWeight: '700',
     letterSpacing: 0.8,
+    fontVariant: ['tabular-nums'],
   },
   topBtns: {
     flexDirection: 'row',
@@ -350,6 +422,9 @@ const styles = StyleSheet.create({
   roundBtnActive: {
     backgroundColor: colors.accent,
     borderColor: colors.accent,
+  },
+  disabledBtn: {
+    opacity: 0.4,
   },
   bottomControls: {
     position: 'absolute',
@@ -418,23 +493,6 @@ const styles = StyleSheet.create({
   previewMedia: {
     width: '100%',
     height: '100%',
-  },
-  videoPreviewPlaceholder: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: spacing.xl,
-    gap: spacing.sm,
-  },
-  videoPreviewText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  videoUriText: {
-    fontSize: 11,
-    color: colors.textSecondary,
-    maxWidth: '90%',
   },
   previewActions: {
     flexDirection: 'row',

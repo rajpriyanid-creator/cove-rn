@@ -1,5 +1,7 @@
 node_modules/
 mobile/node_modules/
+relay/node_modules/
+relay/data/
 mobile/android/
 mobile/ios/
 mobile/.expo/

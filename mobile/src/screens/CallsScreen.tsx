@@ -25,11 +25,15 @@ import {
 import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
 
-function formatDuration(sec: number): string {
-  if (sec <= 0) return 'No answer';
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
+function formatCallMeta(item: StoredCall): string {
+  if (item.durationSec > 0) {
+    const m = Math.floor(item.durationSec / 60);
+    const s = item.durationSec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+  if (item.status === 'declined') return 'Declined';
+  if (item.status === 'missed') return 'Missed';
+  return 'Cancelled';
 }
 
 function formatTime(ts: number): string {
@@ -95,7 +99,7 @@ export function CallsScreen({ refreshToken = 0 }: { refreshToken?: number }) {
               {item.peerName}
             </Text>
             <Text style={styles.callSub}>
-              {item.kind === 'video' ? 'Video' : 'Audio'} · {formatDuration(item.durationSec)}
+              {item.kind === 'video' ? 'Video' : 'Audio'} · {formatCallMeta(item)}
             </Text>
           </View>
           <View style={styles.callRight}>

@@ -1,7 +1,15 @@
 /**
- * Live 1:1 WebRTC Call Manager for Cove Android (react-native-webrtc).
- * DTLS-SRTP encrypted peer-to-peer audio & video over the relay signalling socket.
+ * Production 1:1 WebRTC Call Manager for Cove Android (react-native-webrtc).
+ * Fixes applied from SDK 52 + Android 12-15 audit:
+ * - Explicit runtime PermissionsAndroid.requestMultiple before getUserMedia
+ * - Both oniceconnectionstatechange + onconnectionstatechange
+ * - Monotonic call generation token to prevent hangup/offer races
+ * - Grace timer on transient 'disconnected' (mobile Wi-Fi <-> 4G handoff)
+ * - 45s unanswered ring timeout + call:ringing handling
+ * - Unified Plan createOffer() (no deprecated constraints)
+ * - Visible error state before returning to idle
  */
+import { PermissionsAndroid, Platform } from 'react-native';
 import {
   mediaDevices,
   MediaStream,
@@ -27,6 +35,8 @@ export interface ActiveCallSnapshot {
   durationSec: number;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
+  remoteStreamRev: number;
+  statusNote: string | null;
   error: string | null;
 }
 
@@ -42,10 +52,29 @@ const IDLE_SNAPSHOT: ActiveCallSnapshot = {
   durationSec: 0,
   localStream: null,
   remoteStream: null,
+  remoteStreamRev: 0,
+  statusNote: null,
   error: null,
 };
 
 type CallListener = (snapshot: ActiveCallSnapshot) => void;
+
+async function requestCallPermissions(kind: 'audio' | 'video'): Promise<boolean> {
+  if (Platform.OS !== 'android') return true;
+  const perms: string[] = [PermissionsAndroid.PERMISSIONS.RECORD_AUDIO];
+  if (kind === 'video') perms.push(PermissionsAndroid.PERMISSIONS.CAMERA);
+  if (typeof Platform.Version === 'number' && Platform.Version >= 31) {
+    perms.push(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT);
+  }
+  const results = await PermissionsAndroid.requestMultiple(
+    perms as Parameters<typeof PermissionsAndroid.requestMultiple>[0],
+  );
+  const micOk = results[PermissionsAndroid.PERMISSIONS.RECORD_AUDIO] === PermissionsAndroid.RESULTS.GRANTED;
+  const camOk =
+    kind !== 'video' ||
+    results[PermissionsAndroid.PERMISSIONS.CAMERA] === PermissionsAndroid.RESULTS.GRANTED;
+  return micOk && camOk;
+}
 
 class CoveWebRtcManager {
   private pc: RTCPeerConnection | null = null;
@@ -54,9 +83,14 @@ class CoveWebRtcManager {
   private pendingOffer: { type: string; sdp: string } | null = null;
   private pendingCandidates: Record<string, unknown>[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
+  private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private ringTimeout: ReturnType<typeof setTimeout> | null = null;
+  private endResetTimer: ReturnType<typeof setTimeout> | null = null;
   private snapshot: ActiveCallSnapshot = { ...IDLE_SNAPSHOT };
   private listeners = new Set<CallListener>();
   private callStartedAt = 0;
+  private generation = 0;
+  private streamRev = 0;
 
   subscribe(listener: CallListener): () => void {
     this.listeners.add(listener);
@@ -71,47 +105,129 @@ class CoveWebRtcManager {
     for (const l of this.listeners) l(this.snapshot);
   }
 
-  private async ensurePeerConnection(peerId: string, callId: string): Promise<RTCPeerConnection> {
-    const { iceServers } = await relayClient.fetchIceServers();
+  private clearAllTimers(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+    if (this.ringTimeout) {
+      clearTimeout(this.ringTimeout);
+      this.ringTimeout = null;
+    }
+    if (this.endResetTimer) {
+      clearTimeout(this.endResetTimer);
+      this.endResetTimer = null;
+    }
+  }
+
+  private isStale(gen: number, callId: string): boolean {
+    return gen !== this.generation || this.snapshot.callId !== callId || this.snapshot.phase === 'idle';
+  }
+
+  private async ensurePeerConnection(peerId: string, callId: string, gen: number): Promise<RTCPeerConnection> {
+    const { iceServers, hasTurn } = await relayClient.fetchIceServers();
+    if (this.isStale(gen, callId)) {
+      throw new Error('Call cancelled');
+    }
     const pc = new RTCPeerConnection({ iceServers });
 
     (pc as unknown as { onicecandidate: (e: { candidate: RTCIceCandidate | null }) => void }).onicecandidate = (e) => {
-      if (e.candidate) {
-        relayClient.sendCallSignal(peerId, {
-          type: 'call:ice',
-          callId,
-          candidate: e.candidate.toJSON() as Record<string, unknown>,
-        });
+      const cand = e.candidate;
+      if (!cand || !cand.candidate) return;
+      const payload =
+        typeof cand.toJSON === 'function'
+          ? (cand.toJSON() as Record<string, unknown>)
+          : {
+              candidate: cand.candidate,
+              sdpMid: cand.sdpMid,
+              sdpMLineIndex: cand.sdpMLineIndex,
+            };
+      relayClient.sendCallSignal(peerId, {
+        type: 'call:ice',
+        callId,
+        candidate: payload,
+      });
+    };
+
+    (pc as unknown as { ontrack: (e: { track?: MediaStreamTrack; streams?: MediaStream[] }) => void }).ontrack = (e) => {
+      const incoming = e.streams?.[0];
+      if (incoming) {
+        this.remoteStream = incoming;
+      } else if (e.track) {
+        if (!this.remoteStream) {
+          this.remoteStream = new MediaStream();
+        }
+        this.remoteStream.addTrack(e.track);
+      }
+      this.streamRev += 1;
+      this.emit({ remoteStream: this.remoteStream, remoteStreamRev: this.streamRev });
+    };
+
+    const handleTransportState = (state: string | undefined, source: 'ice' | 'conn') => {
+      if (this.isStale(gen, callId)) return;
+      if (state === 'connected' || state === 'completed') {
+        if (this.disconnectTimer) {
+          clearTimeout(this.disconnectTimer);
+          this.disconnectTimer = null;
+        }
+        if (this.ringTimeout) {
+          clearTimeout(this.ringTimeout);
+          this.ringTimeout = null;
+        }
+        this.startDurationTimer();
+        this.emit({ phase: 'connected', statusNote: null });
+      } else if (state === 'disconnected') {
+        this.emit({ statusNote: 'Reconnecting...' });
+        if (!this.disconnectTimer) {
+          this.disconnectTimer = setTimeout(() => {
+            if (!this.isStale(gen, callId)) {
+              this.finishCall(this.snapshot.durationSec > 0 ? 'completed' : 'missed', 'Connection lost');
+            }
+          }, 12000);
+        }
+      } else if (state === 'failed') {
+        const msg =
+          source === 'ice' && !hasTurn
+            ? 'Direct connection blocked by carrier NAT'
+            : 'Call connection failed';
+        this.finishCall(this.snapshot.durationSec > 0 ? 'completed' : 'missed', msg);
       }
     };
 
-    (pc as unknown as { ontrack: (e: { streams: MediaStream[] }) => void }).ontrack = (e) => {
-      const stream = e.streams?.[0];
-      if (stream) {
-        this.remoteStream = stream;
-        this.emit({ remoteStream: stream });
-      }
+    (pc as unknown as { oniceconnectionstatechange: () => void }).oniceconnectionstatechange = () => {
+      const state = (pc as unknown as { iceConnectionState?: string }).iceConnectionState;
+      handleTransportState(state, 'ice');
     };
 
     (pc as unknown as { onconnectionstatechange: () => void }).onconnectionstatechange = () => {
       const state = (pc as unknown as { connectionState?: string }).connectionState;
-      if (state === 'connected') {
-        this.startDurationTimer();
-        this.emit({ phase: 'connected' });
-      } else if (state === 'disconnected' || state === 'failed') {
-        this.finishCall('completed');
-      }
+      handleTransportState(state, 'conn');
     };
 
     this.pc = pc;
     return pc;
   }
 
-  private async openLocalMedia(kind: 'audio' | 'video'): Promise<MediaStream> {
+  private async openLocalMedia(kind: 'audio' | 'video', gen: number, callId: string): Promise<MediaStream> {
+    const granted = await requestCallPermissions(kind);
+    if (!granted) {
+      throw new Error(kind === 'video' ? 'Camera and microphone permissions required' : 'Microphone permission required');
+    }
+    if (this.isStale(gen, callId)) {
+      throw new Error('Call cancelled');
+    }
     const stream = (await mediaDevices.getUserMedia({
       audio: true,
       video: kind === 'video' ? { facingMode: 'user', width: 640, height: 480, frameRate: 24 } : false,
     })) as MediaStream;
+    if (this.isStale(gen, callId)) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error('Call cancelled');
+    }
     this.localStream = stream;
     this.emit({ localStream: stream });
     return stream;
@@ -124,10 +240,12 @@ class CoveWebRtcManager {
   }): Promise<void> {
     if (this.snapshot.phase !== 'idle') return;
     if (relayClient.connectionState !== 'connected') {
-      throw new Error('Relay offline. Connect first to place a live call.');
+      throw new Error('Offline — wait for server connection before calling.');
     }
 
+    const gen = ++this.generation;
     const callId = await generateId('call');
+    this.clearAllTimers();
     this.pendingCandidates = [];
     this.callStartedAt = Date.now();
     this.emit({
@@ -140,25 +258,39 @@ class CoveWebRtcManager {
       muted: false,
       cameraOff: params.kind === 'audio',
       durationSec: 0,
+      statusNote: 'Starting...',
       error: null,
     });
 
+    this.ringTimeout = setTimeout(() => {
+      if (!this.isStale(gen, callId) && this.snapshot.phase !== 'connected') {
+        relayClient.sendCallSignal(params.peerId, { type: 'call:hangup', callId });
+        this.finishCall('missed', 'No answer');
+      }
+    }, 45000);
+
     try {
-      const stream = await this.openLocalMedia(params.kind);
-      const pc = await this.ensurePeerConnection(params.peerId, callId);
+      const stream = await this.openLocalMedia(params.kind, gen, callId);
+      const pc = await this.ensurePeerConnection(params.peerId, callId, gen);
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
-      const offer = await pc.createOffer({});
+      const offer = await pc.createOffer();
+      if (this.isStale(gen, callId)) return;
       await pc.setLocalDescription(offer);
-      relayClient.sendCallSignal(params.peerId, {
+
+      const sent = relayClient.sendCallSignal(params.peerId, {
         type: 'call:offer',
         callId,
         callType: params.kind,
         sdp: { type: offer.type ?? 'offer', sdp: offer.sdp ?? '' },
       });
+      if (!sent) {
+        throw new Error('Could not reach server to place call');
+      }
+      this.emit({ statusNote: null });
     } catch (err) {
-      this.emit({ error: err instanceof Error ? err.message : 'Unable to start call' });
-      await this.finishCall('declined');
+      if (gen !== this.generation) return;
+      await this.finishCall('declined', err instanceof Error ? err.message : 'Unable to start call');
     }
   }
 
@@ -168,6 +300,8 @@ class CoveWebRtcManager {
         relayClient.sendCallSignal(fromDeviceId, { type: 'call:busy', callId: signal.callId });
         return;
       }
+      ++this.generation;
+      this.clearAllTimers();
       this.pendingOffer = signal.sdp;
       this.pendingCandidates = [];
       this.callStartedAt = Date.now();
@@ -181,6 +315,7 @@ class CoveWebRtcManager {
         muted: false,
         cameraOff: signal.callType === 'audio',
         durationSec: 0,
+        statusNote: null,
         error: null,
       });
       relayClient.sendCallSignal(fromDeviceId, { type: 'call:ringing', callId: signal.callId });
@@ -189,16 +324,27 @@ class CoveWebRtcManager {
 
     if (signal.callId !== this.snapshot.callId) return;
 
+    if (signal.type === 'call:ringing' && this.snapshot.direction === 'outgoing') {
+      this.emit({ phase: 'ringing', statusNote: 'Ringing...' });
+      return;
+    }
+
     if (signal.type === 'call:answer' && this.pc) {
-      await this.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-      await this.flushCandidates();
-      this.emit({ phase: 'connecting' });
+      try {
+        await this.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+        await this.flushCandidates();
+        this.emit({ phase: 'connecting', statusNote: 'Connecting media...' });
+      } catch {
+        await this.finishCall('missed', 'Failed to negotiate media');
+      }
       return;
     }
 
     if (signal.type === 'call:ice') {
+      const cand = signal.candidate as { candidate?: string };
+      if (!cand?.candidate) return;
       if (this.pc && this.pc.remoteDescription) {
-        await this.pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+        await this.pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(() => {});
       } else {
         this.pendingCandidates.push(signal.candidate);
       }
@@ -206,12 +352,12 @@ class CoveWebRtcManager {
     }
 
     if (signal.type === 'call:decline' || signal.type === 'call:busy') {
-      await this.finishCall('declined');
+      await this.finishCall('declined', signal.type === 'call:busy' ? 'Contact is busy' : 'Call declined');
       return;
     }
 
     if (signal.type === 'call:hangup') {
-      await this.finishCall(this.snapshot.durationSec > 0 ? 'completed' : 'missed');
+      await this.finishCall(this.snapshot.durationSec > 0 ? 'completed' : 'missed', 'Call ended');
     }
   }
 
@@ -219,38 +365,51 @@ class CoveWebRtcManager {
     const { peerId, callId, kind } = this.snapshot;
     if (!peerId || !callId || !this.pendingOffer) return;
 
-    this.emit({ phase: 'connecting' });
+    const gen = this.generation;
+    const offer = this.pendingOffer;
+    this.pendingOffer = null;
+    this.emit({ phase: 'connecting', statusNote: 'Connecting...' });
+
     try {
-      const stream = await this.openLocalMedia(kind);
-      const pc = await this.ensurePeerConnection(peerId, callId);
+      const stream = await this.openLocalMedia(kind, gen, callId);
+      const pc = await this.ensurePeerConnection(peerId, callId, gen);
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
-      await pc.setRemoteDescription(new RTCSessionDescription(this.pendingOffer));
-      this.pendingOffer = null;
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
       await this.flushCandidates();
 
       const answer = await pc.createAnswer();
+      if (this.isStale(gen, callId)) return;
       await pc.setLocalDescription(answer);
-      relayClient.sendCallSignal(peerId, {
+
+      const sent = relayClient.sendCallSignal(peerId, {
         type: 'call:answer',
         callId,
         sdp: { type: answer.type ?? 'answer', sdp: answer.sdp ?? '' },
       });
+      if (!sent) {
+        throw new Error('Could not reach server to answer call');
+      }
     } catch (err) {
-      this.emit({ error: err instanceof Error ? err.message : 'Unable to answer call' });
-      await this.finishCall('missed');
+      if (gen !== this.generation) return;
+      await this.finishCall('missed', err instanceof Error ? err.message : 'Unable to answer call');
     }
   }
 
   async declineOrHangup(): Promise<void> {
-    const { peerId, callId, phase, durationSec } = this.snapshot;
-    if (peerId && callId) {
+    const { peerId, callId, phase, durationSec, direction } = this.snapshot;
+    if (peerId && callId && phase !== 'ended') {
       relayClient.sendCallSignal(peerId, {
-        type: phase === 'ringing' ? 'call:decline' : 'call:hangup',
+        type: phase === 'ringing' && direction === 'incoming' ? 'call:decline' : 'call:hangup',
         callId,
       });
     }
-    const status = phase === 'ringing' ? 'declined' : durationSec > 0 ? 'completed' : 'outgoing';
+    const status =
+      phase === 'ringing' && direction === 'incoming'
+        ? 'declined'
+        : durationSec > 0
+          ? 'completed'
+          : 'outgoing';
     await this.finishCall(status);
   }
 
@@ -294,16 +453,20 @@ class CoveWebRtcManager {
     }, 1000);
   }
 
-  private async finishCall(status: 'completed' | 'missed' | 'declined' | 'outgoing'): Promise<void> {
+  private async finishCall(
+    status: 'completed' | 'missed' | 'declined' | 'outgoing',
+    errorMsg?: string,
+  ): Promise<void> {
     const { callId, peerId, peerName, kind, direction, durationSec } = this.snapshot;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    this.generation += 1;
+    this.clearAllTimers();
+
     this.localStream?.getTracks().forEach((t) => t.stop());
     this.localStream = null;
     this.remoteStream = null;
-    this.pc?.close();
+    try {
+      this.pc?.close();
+    } catch {}
     this.pc = null;
     this.pendingOffer = null;
     this.pendingCandidates = [];
@@ -321,7 +484,20 @@ class CoveWebRtcManager {
       }).catch(() => {});
     }
 
-    this.emit({ ...IDLE_SNAPSHOT });
+    if (errorMsg) {
+      this.emit({
+        phase: 'ended',
+        localStream: null,
+        remoteStream: null,
+        error: errorMsg,
+        statusNote: null,
+      });
+      this.endResetTimer = setTimeout(() => {
+        this.emit({ ...IDLE_SNAPSHOT });
+      }, 2200);
+    } else {
+      this.emit({ ...IDLE_SNAPSHOT });
+    }
   }
 }
 

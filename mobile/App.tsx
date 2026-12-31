@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
@@ -25,8 +25,14 @@ import {
 } from 'lucide-react-native';
 import { CallOverlay } from './src/components/CallOverlay';
 import { relayClient } from './src/core/relay';
-import { ensureRelaySession, processIncomingEnvelope, syncPendingEnvelopes } from './src/core/session';
-import { getPrimaryPeer, loadSettings } from './src/core/storage';
+import {
+  ensureRelaySession,
+  persistPairedPeer,
+  processIncomingEnvelope,
+  recoverFromAuthError,
+  syncPendingEnvelopes,
+} from './src/core/session';
+import { clearPeers, getPrimaryPeer, loadProfile, loadSettings, PairedPeer } from './src/core/storage';
 import { ActiveCallSnapshot, webrtcCallManager } from './src/core/webrtc';
 import { CallsScreen } from './src/screens/CallsScreen';
 import { ChatScreen } from './src/screens/ChatScreen';
@@ -117,6 +123,7 @@ function CoveBottomTabBar({ state, navigation }: MaterialTopTabBarProps) {
 }
 
 function CoveNavigator() {
+  const peerRef = useRef<PairedPeer | null>(null);
   const [vaultRefresh, setVaultRefresh] = useState(0);
   const [chatRefresh, setChatRefresh] = useState(0);
   const [callsRefresh, setCallsRefresh] = useState(0);
@@ -137,11 +144,14 @@ function CoveNavigator() {
     durationSec: 0,
     localStream: null,
     remoteStream: null,
+    remoteStreamRev: 0,
+    statusNote: null,
     error: null,
   });
 
   useEffect(() => {
     (async () => {
+      peerRef.current = await getPrimaryPeer().catch(() => null);
       try {
         const settings = await loadSettings();
         if (settings.screenshotProtection) {
@@ -154,7 +164,7 @@ function CoveNavigator() {
       }
       await ensureRelaySession().catch(() => {});
     })();
-  }, []);
+  }, [profileVersion]);
 
   useEffect(() => {
     const unsubCall = webrtcCallManager.subscribe((snapshot) => {
@@ -168,27 +178,48 @@ function CoveNavigator() {
       onStateChange: (state) => {
         if (state === 'connected') {
           syncPendingEnvelopes().then((count) => {
-            if (count > 0) setChatRefresh((n) => n + 1);
+            if (count > 0) {
+              setChatRefresh((n) => n + 1);
+              setVaultRefresh((n) => n + 1);
+            }
           });
+        }
+      },
+      onAuthError: () => {
+        recoverFromAuthError().catch(() => {});
+      },
+      onPeerPaired: async (remotePeer, conversationId) => {
+        const profile = await loadProfile();
+        const saved = await persistPairedPeer(profile, remotePeer, conversationId);
+        peerRef.current = saved;
+        setChatRefresh((n) => n + 1);
+      },
+      onPeerRevoked: async (deviceId) => {
+        if (peerRef.current?.deviceId === deviceId) {
+          peerRef.current = null;
+          await clearPeers();
+          setChatRefresh((n) => n + 1);
         }
       },
       onEnvelope: async (envelope) => {
         const saved = await processIncomingEnvelope(envelope).catch(() => null);
-        if (saved || envelope.kind === 'receipt') {
+        if (saved) {
+          setChatRefresh((n) => n + 1);
+          if (saved.mediaId) setVaultRefresh((n) => n + 1);
+        } else if (envelope.kind === 'receipt') {
           setChatRefresh((n) => n + 1);
         }
       },
-      onCallSignal: async (fromDeviceId, signal) => {
-        const peer = await getPrimaryPeer();
-        const name = peer && peer.deviceId === fromDeviceId ? peer.displayName : 'Contact';
-        await webrtcCallManager.handleIncomingSignal(fromDeviceId, name, signal).catch(() => {});
+      onCallSignal: (fromDeviceId, signal) => {
+        const cached = peerRef.current;
+        const name = cached && cached.deviceId === fromDeviceId ? cached.displayName : 'Contact';
+        webrtcCallManager.handleIncomingSignal(fromDeviceId, name, signal).catch(() => {});
       },
     });
 
     return () => {
       unsubCall();
       unsubRelay();
-      relayClient.disconnect();
     };
   }, []);
 
@@ -227,6 +258,9 @@ function CoveNavigator() {
               onConsumePendingSnap={() => setPendingSnap(null)}
               profileVersion={profileVersion}
               refreshToken={chatRefresh}
+              onPeerChanged={(p) => {
+                peerRef.current = p;
+              }}
             />
           )}
         </Tab.Screen>

@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'mobile/**'
+      - 'relay/**'
       - '.github/workflows/build-react-native-apk.yml'
 
 jobs:
@@ -42,13 +43,19 @@ jobs:
           [ -d "$SDK_DIR/platforms/android-35" ] || "$SDKMANAGER" "platforms;android-35"
           [ -d "$SDK_DIR/build-tools/35.0.0" ] || "$SDKMANAGER" "build-tools;35.0.0"
 
+      - name: Test zero-knowledge relay (persistence, blobs, pairing)
+        working-directory: relay
+        run: |
+          npm install --omit=dev
+          node --test test_relay.mjs
+
       - name: Install mobile dependencies
         run: npm install --legacy-peer-deps
 
       - name: Type-check mobile app
         run: npm run typecheck
 
-      - name: Generate native Android project (SQLCipher, WebRTC & ProGuard)
+      - name: Generate native Android project (SQLCipher, WebRTC, Video & ProGuard)
         run: npx expo prebuild --platform android --non-interactive --clean
 
       - name: Build optimized arm64-v8a Release APK (unsigned debug key)

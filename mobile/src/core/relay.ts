@@ -1,7 +1,12 @@
 /**
  * Production Zero-Knowledge Relay REST + WebSocket client for Cove Android.
- * Auto-registers device with real P-256 ECDH/ECDSA public keys on connect.
+ * Features:
+ * - Guaranteed envelope ack tracking (envelope:sent / envelope:error)
+ * - Auto-reauth hook on REST 401 and WS auth:error (handles Render restarts)
+ * - Exponential reconnect backoff & stale-socket guards
+ * - Encrypted binary media blob upload / download / delete
  */
+import * as FileSystem from 'expo-file-system';
 import type { EncryptedEnvelope, PublicKeyBundle } from './crypto';
 
 export type { EncryptedEnvelope, PublicKeyBundle };
@@ -47,6 +52,7 @@ export type SignalPayload =
 
 export interface RelayEventHandlers {
   onStateChange?: (state: RelayConnectionState) => void;
+  onAuthError?: () => void;
   onEnvelope?: (envelope: EncryptedEnvelope) => void;
   onPeerPaired?: (peer: PeerResponse, conversationId: string) => void;
   onPeerRevoked?: (deviceId: string) => void;
@@ -69,6 +75,22 @@ function toWsUrl(httpUrl: string): string {
   return `${httpUrl.replace(/^http:\/\//, 'ws://')}/ws`;
 }
 
+// Public STUN fallback (always paired with server TURN when configured on Render)
+const FALLBACK_ICE: IceServerResponse = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
+  ],
+  hasTurn: false,
+};
+
+interface PendingAck {
+  resolve: (v: { id: string; stored: boolean; deliveredLive: boolean }) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 export class CoveRelayClient {
   private serverUrl = '';
   private authToken = '';
@@ -76,9 +98,12 @@ export class CoveRelayClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectAttempt = 0;
   private manuallyClosed = false;
+  private authBlocked = false;
   private state: RelayConnectionState = 'disconnected';
   private listeners = new Set<RelayEventHandlers>();
+  private pendingAcks = new Map<string, PendingAck>();
 
   configure(config: { serverUrl: string; authToken: string; deviceId: string }): void {
     const nextUrl = normalizeServerUrl(config.serverUrl);
@@ -87,13 +112,19 @@ export class CoveRelayClient {
       config.authToken !== this.authToken ||
       config.deviceId !== this.deviceId;
     if (changed) {
-      if (this.ws) {
-        this.ws.close();
-        this.ws = null;
+      const oldWs = this.ws;
+      this.ws = null;
+      this.clearTimers();
+      if (oldWs) {
+        try {
+          oldWs.close();
+        } catch {}
       }
       this.serverUrl = nextUrl;
       this.authToken = config.authToken;
       this.deviceId = config.deviceId;
+      this.authBlocked = false;
+      this.reconnectAttempt = 0;
     }
   }
 
@@ -109,33 +140,37 @@ export class CoveRelayClient {
     return this.state;
   }
 
-  get hasEndpoint(): boolean {
-    return this.serverUrl.length > 0;
-  }
-
   get isRegistered(): boolean {
     return this.serverUrl.length > 0 && this.authToken.length > 0 && this.deviceId.length > 0;
+  }
+
+  authHeader(): Record<string, string> {
+    return this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {};
+  }
+
+  mediaBlobUrl(blobId: string): string {
+    return `${this.serverUrl}/api/media/${encodeURIComponent(blobId)}`;
   }
 
   private emitState(next: RelayConnectionState): void {
     if (this.state === next) return;
     this.state = next;
-    for (const l of this.listeners) {
-      l.onStateChange?.(next);
-    }
+    for (const l of this.listeners) l.onStateChange?.(next);
+  }
+
+  private emitAuthError(): void {
+    for (const l of this.listeners) l.onAuthError?.();
   }
 
   private headers(): Record<string, string> {
     const base: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (this.authToken) {
-      base.Authorization = `Bearer ${this.authToken}`;
-    }
+    if (this.authToken) base.Authorization = `Bearer ${this.authToken}`;
     return base;
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (!this.serverUrl) {
-      throw new Error('Add your relay server URL first.');
+      throw new Error('Server URL not configured.');
     }
     const response = await fetch(`${this.serverUrl}${path}`, {
       ...init,
@@ -144,6 +179,9 @@ export class CoveRelayClient {
         ...((init.headers as Record<string, string> | undefined) ?? {}),
       },
     });
+    if (response.status === 401 && path !== '/api/devices/register') {
+      this.emitAuthError();
+    }
     if (!response.ok) {
       const detail = await response.text().catch(() => '');
       throw new Error(`HTTP ${response.status}: ${detail || response.statusText}`);
@@ -168,6 +206,7 @@ export class CoveRelayClient {
     );
     this.deviceId = result.deviceId;
     this.authToken = result.authToken;
+    this.authBlocked = false;
     return result;
   }
 
@@ -198,18 +237,60 @@ export class CoveRelayClient {
     try {
       return await this.request<IceServerResponse>('/api/ice-servers', { method: 'GET' });
     } catch {
-      return {
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }],
-        hasTurn: false,
-      };
+      return FALLBACK_ICE;
     }
   }
 
-  async sendEnvelope(envelope: EncryptedEnvelope): Promise<{ id: string; stored: boolean; deliveredLive: boolean }> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'envelope:send', envelope }));
-      return { id: envelope.id, stored: true, deliveredLive: true };
+  async uploadMediaBlob(blobId: string, fileUri: string, recipientDeviceId: string): Promise<void> {
+    const res = await FileSystem.uploadAsync(this.mediaBlobUrl(blobId), fileUri, {
+      httpMethod: 'PUT',
+      uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+      headers: {
+        ...this.authHeader(),
+        'Content-Type': 'application/octet-stream',
+        'X-Recipient-Id': recipientDeviceId,
+      },
+    });
+    if (res.status === 401) {
+      this.emitAuthError();
     }
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Upload failed (${res.status}): ${res.body || 'error'}`);
+    }
+  }
+
+  async deleteMediaBlob(blobId: string): Promise<void> {
+    await this.request(`/api/media/${encodeURIComponent(blobId)}`, { method: 'DELETE' });
+  }
+
+  async sendEnvelope(
+    envelope: EncryptedEnvelope,
+  ): Promise<{ id: string; stored: boolean; deliveredLive: boolean }> {
+    const activeWs = this.ws;
+    if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingAcks.delete(envelope.id);
+          // Fallback to REST POST if WS ack timed out
+          this.request<{ id: string; stored: boolean; deliveredLive: boolean }>('/api/envelopes', {
+            method: 'POST',
+            body: JSON.stringify({ envelope }),
+          })
+            .then(resolve)
+            .catch(reject);
+        }, 7000);
+
+        this.pendingAcks.set(envelope.id, { resolve, reject, timer });
+        try {
+          activeWs.send(JSON.stringify({ type: 'envelope:send', envelope }));
+        } catch (err) {
+          clearTimeout(timer);
+          this.pendingAcks.delete(envelope.id);
+          reject(err instanceof Error ? err : new Error('WebSocket send failed'));
+        }
+      });
+    }
+
     return this.request<{ id: string; stored: boolean; deliveredLive: boolean }>('/api/envelopes', {
       method: 'POST',
       body: JSON.stringify({ envelope }),
@@ -236,7 +317,7 @@ export class CoveRelayClient {
   }
 
   connect(): void {
-    if (!this.serverUrl || !this.authToken || !this.deviceId) return;
+    if (!this.serverUrl || !this.authToken || !this.deviceId || this.authBlocked) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -249,6 +330,7 @@ export class CoveRelayClient {
       this.ws = ws;
 
       ws.onopen = () => {
+        if (this.ws !== ws) return;
         ws.send(
           JSON.stringify({
             type: 'auth',
@@ -259,27 +341,51 @@ export class CoveRelayClient {
       };
 
       ws.onmessage = (event) => {
+        if (this.ws !== ws) return;
         try {
           const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
           if (msg.type === 'auth:ok') {
+            this.reconnectAttempt = 0;
+            this.authBlocked = false;
             this.emitState('connected');
             const peerOnline = (msg.peerOnline as Record<string, boolean>) ?? {};
             for (const [devId, online] of Object.entries(peerOnline)) {
               for (const l of this.listeners) l.onPresence?.(devId, Boolean(online));
             }
+            this.clearPing();
             this.pingTimer = setInterval(() => {
-              if (this.ws?.readyState === WebSocket.OPEN) {
-                this.ws.send(JSON.stringify({ type: 'ping' }));
+              if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'ping' }));
               }
             }, 25000);
           } else if (msg.type === 'auth:error') {
+            this.authBlocked = true;
             this.emitState('disconnected');
+            this.emitAuthError();
+          } else if (msg.type === 'envelope:sent' && typeof msg.id === 'string') {
+            const p = this.pendingAcks.get(msg.id);
+            if (p) {
+              clearTimeout(p.timer);
+              this.pendingAcks.delete(msg.id);
+              p.resolve({
+                id: msg.id,
+                stored: Boolean(msg.stored),
+                deliveredLive: Boolean(msg.deliveredLive),
+              });
+            }
+          } else if (msg.type === 'envelope:error' && typeof msg.id === 'string') {
+            const p = this.pendingAcks.get(msg.id);
+            if (p) {
+              clearTimeout(p.timer);
+              this.pendingAcks.delete(msg.id);
+              p.reject(new Error(String(msg.error || 'Envelope rejected')));
+            }
           } else if (msg.type === 'envelope:new' && msg.envelope) {
             const env = msg.envelope as EncryptedEnvelope;
             for (const l of this.listeners) l.onEnvelope?.(env);
           } else if (msg.type === 'peer:paired' && msg.peer && typeof msg.conversationId === 'string') {
-            const p = msg.peer as PeerResponse;
-            for (const l of this.listeners) l.onPeerPaired?.(p, msg.conversationId as string);
+            const peer = msg.peer as PeerResponse;
+            for (const l of this.listeners) l.onPeerPaired?.(peer, msg.conversationId as string);
           } else if (msg.type === 'peer:revoked' && typeof msg.deviceId === 'string') {
             for (const l of this.listeners) l.onPeerRevoked?.(msg.deviceId as string);
           } else if (msg.type === 'typing' && typeof msg.fromDeviceId === 'string') {
@@ -292,25 +398,27 @@ export class CoveRelayClient {
             }
           }
         } catch {
-          // Ignore malformed relay frame
+          // Ignore malformed frame
         }
       };
 
       ws.onerror = () => {
+        if (this.ws !== ws) return;
         this.emitState('disconnected');
       };
 
       ws.onclose = () => {
+        if (this.ws !== ws) return;
         this.ws = null;
         this.clearPing();
         this.emitState('disconnected');
-        if (!this.manuallyClosed) {
+        if (!this.manuallyClosed && !this.authBlocked) {
           this.scheduleReconnect();
         }
       };
     } catch {
       this.emitState('disconnected');
-      if (!this.manuallyClosed) {
+      if (!this.manuallyClosed && !this.authBlocked) {
         this.scheduleReconnect();
       }
     }
@@ -331,14 +439,18 @@ export class CoveRelayClient {
 
   sendCallSignal(recipientDeviceId: string, signal: SignalPayload): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({
-          type: 'signal',
-          toDeviceId: recipientDeviceId,
-          signal,
-        }),
-      );
-      return true;
+      try {
+        this.ws.send(
+          JSON.stringify({
+            type: 'signal',
+            toDeviceId: recipientDeviceId,
+            signal,
+          }),
+        );
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }
@@ -346,18 +458,28 @@ export class CoveRelayClient {
   disconnect(): void {
     this.manuallyClosed = true;
     this.clearTimers();
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    const oldWs = this.ws;
+    this.ws = null;
+    if (oldWs) {
+      try {
+        oldWs.close();
+      } catch {}
     }
+    for (const [, p] of this.pendingAcks) {
+      clearTimeout(p.timer);
+      p.reject(new Error('Disconnected'));
+    }
+    this.pendingAcks.clear();
     this.emitState('disconnected');
   }
 
   private scheduleReconnect(): void {
     this.clearReconnect();
+    const delay = Math.min(30000, 2000 * Math.pow(2, this.reconnectAttempt));
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 5);
     this.reconnectTimer = setTimeout(() => {
-      if (!this.manuallyClosed) this.connect();
-    }, 3500);
+      if (!this.manuallyClosed && !this.authBlocked) this.connect();
+    }, delay);
   }
 
   private clearPing(): void {

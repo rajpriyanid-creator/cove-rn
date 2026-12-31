@@ -26,19 +26,40 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
 
   const isVideo = call.kind === 'video';
   const statusLabel =
-    call.phase === 'ringing'
-      ? `Incoming ${isVideo ? 'video' : 'audio'} call`
-      : call.phase === 'calling'
-        ? 'Calling...'
-        : call.phase === 'connecting'
-          ? 'Connecting...'
-          : formatTimer(call.durationSec);
+    call.phase === 'ended'
+      ? call.error || 'Call ended'
+      : call.statusNote
+        ? call.statusNote
+        : call.phase === 'ringing'
+          ? call.direction === 'incoming'
+            ? `Incoming ${isVideo ? 'video' : 'audio'} call`
+            : 'Ringing...'
+          : call.phase === 'calling'
+            ? 'Calling...'
+            : call.phase === 'connecting'
+              ? 'Connecting...'
+              : formatTimer(call.durationSec);
 
   return (
-    <Modal visible animationType="fade" statusBarTranslucent transparent={false}>
-      <View style={[styles.container, { paddingTop: insets.top + spacing.lg, paddingBottom: Math.max(insets.bottom, spacing.xl) }]}>
+    <Modal
+      visible
+      animationType="fade"
+      statusBarTranslucent
+      transparent={false}
+      onRequestClose={() => webrtcCallManager.declineOrHangup()}
+    >
+      <View
+        style={[
+          styles.container,
+          {
+            paddingTop: insets.top + spacing.lg,
+            paddingBottom: Math.max(insets.bottom, spacing.xl),
+          },
+        ]}
+      >
         {isVideo && call.remoteStream ? (
           <RTCView
+            key={`remote-${call.remoteStreamRev}`}
             streamURL={call.remoteStream.toURL()}
             style={StyleSheet.absoluteFill}
             objectFit="cover"
@@ -52,82 +73,93 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
               style={StyleSheet.absoluteFill}
               objectFit="cover"
               mirror
-              zOrder={2}
+              zOrder={1}
             />
           </View>
         ) : null}
 
         <View style={styles.topMeta}>
           <Text style={styles.peerName}>{call.peerName}</Text>
-          <Text style={styles.statusText}>{statusLabel}</Text>
-          {call.error ? <Text style={styles.errorText}>{call.error}</Text> : null}
+          <Text style={[styles.statusText, call.phase === 'ended' && call.error && styles.errorText]}>
+            {statusLabel}
+          </Text>
         </View>
 
-        <View style={styles.controls}>
-          {call.phase === 'ringing' ? (
-            <>
-              <Pressable
-                onPress={() => webrtcCallManager.declineOrHangup()}
-                style={({ pressed }) => [styles.endBtn, pressed && styles.pressed]}
-                accessibilityLabel="Decline call"
-              >
-                <PhoneOff size={24} color={colors.textPrimary} />
-              </Pressable>
-              <Pressable
-                onPress={() => webrtcCallManager.acceptIncomingCall()}
-                style={({ pressed }) => [styles.acceptBtn, pressed && styles.pressed]}
-                accessibilityLabel="Accept call"
-              >
-                <Phone size={24} color={colors.accentText} />
-              </Pressable>
-            </>
-          ) : (
-            <>
-              <Pressable
-                onPress={() => webrtcCallManager.toggleMute()}
-                style={({ pressed }) => [styles.ctrlBtn, call.muted && styles.ctrlActive, pressed && styles.pressed]}
-                accessibilityLabel="Toggle mute"
-              >
-                {call.muted ? (
-                  <MicOff size={22} color={colors.accentText} />
-                ) : (
-                  <Mic size={22} color={colors.textPrimary} />
+        {call.phase !== 'ended' && (
+          <View style={styles.controls}>
+            {call.phase === 'ringing' && call.direction === 'incoming' ? (
+              <>
+                <Pressable
+                  onPress={() => webrtcCallManager.declineOrHangup()}
+                  style={({ pressed }) => [styles.endBtn, pressed && styles.pressed]}
+                  accessibilityLabel="Decline call"
+                >
+                  <PhoneOff size={24} color={colors.textPrimary} />
+                </Pressable>
+                <Pressable
+                  onPress={() => webrtcCallManager.acceptIncomingCall()}
+                  style={({ pressed }) => [styles.acceptBtn, pressed && styles.pressed]}
+                  accessibilityLabel="Accept call"
+                >
+                  <Phone size={24} color={colors.accentText} />
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <Pressable
+                  onPress={() => webrtcCallManager.toggleMute()}
+                  style={({ pressed }) => [
+                    styles.ctrlBtn,
+                    call.muted && styles.ctrlActive,
+                    pressed && styles.pressed,
+                  ]}
+                  accessibilityLabel="Toggle mute"
+                >
+                  {call.muted ? (
+                    <MicOff size={22} color={colors.accentText} />
+                  ) : (
+                    <Mic size={22} color={colors.textPrimary} />
+                  )}
+                </Pressable>
+
+                {isVideo && (
+                  <>
+                    <Pressable
+                      onPress={() => webrtcCallManager.toggleCamera()}
+                      style={({ pressed }) => [
+                        styles.ctrlBtn,
+                        call.cameraOff && styles.ctrlActive,
+                        pressed && styles.pressed,
+                      ]}
+                      accessibilityLabel="Toggle camera"
+                    >
+                      {call.cameraOff ? (
+                        <VideoOff size={22} color={colors.accentText} />
+                      ) : (
+                        <Video size={22} color={colors.textPrimary} />
+                      )}
+                    </Pressable>
+                    <Pressable
+                      onPress={() => webrtcCallManager.flipCamera()}
+                      style={({ pressed }) => [styles.ctrlBtn, pressed && styles.pressed]}
+                      accessibilityLabel="Switch camera"
+                    >
+                      <RefreshCw size={20} color={colors.textPrimary} />
+                    </Pressable>
+                  </>
                 )}
-              </Pressable>
 
-              {isVideo && (
-                <>
-                  <Pressable
-                    onPress={() => webrtcCallManager.toggleCamera()}
-                    style={({ pressed }) => [styles.ctrlBtn, call.cameraOff && styles.ctrlActive, pressed && styles.pressed]}
-                    accessibilityLabel="Toggle camera"
-                  >
-                    {call.cameraOff ? (
-                      <VideoOff size={22} color={colors.accentText} />
-                    ) : (
-                      <Video size={22} color={colors.textPrimary} />
-                    )}
-                  </Pressable>
-                  <Pressable
-                    onPress={() => webrtcCallManager.flipCamera()}
-                    style={({ pressed }) => [styles.ctrlBtn, pressed && styles.pressed]}
-                    accessibilityLabel="Switch camera"
-                  >
-                    <RefreshCw size={20} color={colors.textPrimary} />
-                  </Pressable>
-                </>
-              )}
-
-              <Pressable
-                onPress={() => webrtcCallManager.declineOrHangup()}
-                style={({ pressed }) => [styles.endBtn, pressed && styles.pressed]}
-                accessibilityLabel="End call"
-              >
-                <PhoneOff size={24} color={colors.textPrimary} />
-              </Pressable>
-            </>
-          )}
-        </View>
+                <Pressable
+                  onPress={() => webrtcCallManager.declineOrHangup()}
+                  style={({ pressed }) => [styles.endBtn, pressed && styles.pressed]}
+                  accessibilityLabel="End call"
+                >
+                  <PhoneOff size={24} color={colors.textPrimary} />
+                </Pressable>
+              </>
+            )}
+          </View>
+        )}
       </View>
     </Modal>
   );
@@ -143,11 +175,12 @@ const styles = StyleSheet.create({
   topMeta: {
     alignItems: 'center',
     marginTop: spacing.xxl,
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    backgroundColor: 'rgba(0,0,0,0.55)',
     paddingVertical: spacing.md,
     paddingHorizontal: spacing.lg,
     borderRadius: radius.md,
     alignSelf: 'center',
+    maxWidth: '88%',
   },
   peerName: {
     fontSize: 24,
@@ -159,12 +192,11 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: colors.textSecondary,
     marginTop: 6,
+    textAlign: 'center',
     fontVariant: ['tabular-nums'],
   },
   errorText: {
-    fontSize: 12,
     color: colors.danger,
-    marginTop: 8,
   },
   localPreview: {
     position: 'absolute',

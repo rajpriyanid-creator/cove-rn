@@ -1,8 +1,12 @@
 import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import * as SQLite from 'expo-sqlite';
+import { deleteVaultFile } from './media';
+
+export const DEFAULT_SERVER_URL = 'https://cove-rn.onrender.com';
 
 export type MediaKind = 'photo' | 'video' | 'audio';
+export type MediaDirection = 'sent' | 'received' | 'local';
 export type CallStatus = 'completed' | 'missed' | 'declined' | 'outgoing';
 export type CallDirection = 'incoming' | 'outgoing';
 
@@ -35,6 +39,7 @@ export interface StoredMessage {
   replyToId: string | null;
   replyPreview: string | null;
   mediaId: string | null;
+  mediaKind?: MediaKind | null;
   status: 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
   createdAt: number;
 }
@@ -49,6 +54,7 @@ export interface StoredMediaItem {
   saved: boolean;
   favourite: boolean;
   source: 'snap' | 'chat' | 'imported';
+  direction: MediaDirection;
   createdAt: number;
 }
 
@@ -102,10 +108,6 @@ let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let cachedCipherVersion = 'unavailable';
 let cachedCipherActive = false;
 
-/**
- * Generates or retrieves the 256-bit SQLCipher master key stored inside
- * Android Keystore (`expo-secure-store`, hardware-backed when available).
- */
 async function getOrCreateDbKeyHex(): Promise<string> {
   let keyHex = await SecureStore.getItemAsync(SECURE_KEYS.dbKeyHex, SECURE_STORE_OPTIONS);
   if (!keyHex || !/^[0-9a-f]{64}$/i.test(keyHex)) {
@@ -122,7 +124,6 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
       const dbKeyHex = await getOrCreateDbKeyHex();
       const db = await SQLite.openDatabaseAsync('cove_encrypted.db');
 
-      // Apply SQLCipher 256-bit raw hex key immediately before any table query
       await db.execAsync(`PRAGMA key = "x'${dbKeyHex}'";`);
 
       try {
@@ -134,11 +135,11 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           cachedCipherVersion = `SQLCipher ${cipherRow.cipher_version} (AES-256)`;
         } else {
           cachedCipherActive = false;
-          cachedCipherVersion = 'Standard SQLite (enable useSQLCipher build)';
+          cachedCipherVersion = 'Standard SQLite';
         }
       } catch {
         cachedCipherActive = false;
-        cachedCipherVersion = 'Standard SQLite (enable useSQLCipher build)';
+        cachedCipherVersion = 'Standard SQLite';
       }
 
       await db.execAsync(`
@@ -174,6 +175,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           reply_to_id TEXT,
           reply_preview TEXT,
           media_id TEXT,
+          media_kind TEXT,
           status TEXT NOT NULL,
           created_at INTEGER NOT NULL
         );
@@ -189,6 +191,7 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           saved INTEGER NOT NULL DEFAULT 0,
           favourite INTEGER NOT NULL DEFAULT 0,
           source TEXT NOT NULL,
+          direction TEXT NOT NULL DEFAULT 'local',
           created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_media_created_at
@@ -208,14 +211,17 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           value TEXT NOT NULL
         );
       `);
-      // Safe schema upgrade for existing installs
-      for (const col of [
-        'conversation_id TEXT',
-        'ecdh_public_jwk TEXT',
-        'ecdsa_public_jwk TEXT',
-        'fingerprint TEXT',
+
+      // Safe schema upgrades for existing v1.0 / v1.1 installs
+      for (const stmt of [
+        'ALTER TABLE paired_peers ADD COLUMN conversation_id TEXT;',
+        'ALTER TABLE paired_peers ADD COLUMN ecdh_public_jwk TEXT;',
+        'ALTER TABLE paired_peers ADD COLUMN ecdsa_public_jwk TEXT;',
+        'ALTER TABLE paired_peers ADD COLUMN fingerprint TEXT;',
+        'ALTER TABLE messages ADD COLUMN media_kind TEXT;',
+        "ALTER TABLE media_items ADD COLUMN direction TEXT NOT NULL DEFAULT 'local';",
       ]) {
-        await db.execAsync(`ALTER TABLE paired_peers ADD COLUMN ${col};`).catch(() => {});
+        await db.execAsync(stmt).catch(() => {});
       }
 
       return db;
@@ -254,29 +260,6 @@ export async function generateId(prefix = 'id'): Promise<string> {
   return `${prefix}_${hex}`;
 }
 
-export async function generateFingerprint(deviceId: string): Promise<string> {
-  const digest = await Crypto.digestStringAsync(
-    Crypto.CryptoDigestAlgorithm.SHA256,
-    `cove-device-fp:${deviceId}`,
-  );
-  const clean = digest.slice(0, 32).toUpperCase();
-  return clean.match(/.{1,4}/g)?.join(' ') ?? clean;
-}
-
-export async function computeSafetyNumber(a: string, b: string): Promise<string> {
-  const sorted = [a, b].sort().join(':');
-  const digest = await Crypto.digestStringAsync(
-    Crypto.CryptoDigestAlgorithm.SHA256,
-    `cove-safety:${sorted}`,
-  );
-  const digits = digest
-    .slice(0, 30)
-    .split('')
-    .map((ch) => parseInt(ch, 16) % 10)
-    .join('');
-  return digits.match(/.{1,5}/g)?.join(' ') ?? digits;
-}
-
 export async function loadProfile(): Promise<LocalProfile> {
   let deviceId = await SecureStore.getItemAsync(SECURE_KEYS.deviceId, SECURE_STORE_OPTIONS);
   if (!deviceId) {
@@ -284,19 +267,15 @@ export async function loadProfile(): Promise<LocalProfile> {
     await SecureStore.setItemAsync(SECURE_KEYS.deviceId, deviceId, SECURE_STORE_OPTIONS);
   }
 
-  let fingerprint = await SecureStore.getItemAsync(SECURE_KEYS.fingerprint, SECURE_STORE_OPTIONS);
-  if (!fingerprint) {
-    fingerprint = await generateFingerprint(deviceId);
-    await SecureStore.setItemAsync(SECURE_KEYS.fingerprint, fingerprint, SECURE_STORE_OPTIONS);
-  }
-
+  const fingerprint =
+    (await SecureStore.getItemAsync(SECURE_KEYS.fingerprint, SECURE_STORE_OPTIONS)) ?? '';
   const authToken =
     (await SecureStore.getItemAsync(SECURE_KEYS.authToken, SECURE_STORE_OPTIONS)) ?? '';
   const displayName =
     (await SecureStore.getItemAsync(SECURE_KEYS.displayName, SECURE_STORE_OPTIONS)) ?? 'You';
-  const defaultServer = process.env.EXPO_PUBLIC_SERVER_URL ?? '';
-  const serverUrl =
-    (await SecureStore.getItemAsync(SECURE_KEYS.serverUrl, SECURE_STORE_OPTIONS)) ?? defaultServer;
+  const envDefault = process.env.EXPO_PUBLIC_SERVER_URL ?? DEFAULT_SERVER_URL;
+  const storedUrl = await SecureStore.getItemAsync(SECURE_KEYS.serverUrl, SECURE_STORE_OPTIONS);
+  const serverUrl = storedUrl && storedUrl.trim().length > 0 ? storedUrl : envDefault;
 
   return { deviceId, authToken, displayName, serverUrl, fingerprint };
 }
@@ -400,6 +379,14 @@ export async function clearPeers(): Promise<void> {
   await db.runAsync('DELETE FROM paired_peers');
 }
 
+const STATUS_RANK: Record<StoredMessage['status'], number> = {
+  failed: 0,
+  pending: 1,
+  sent: 2,
+  delivered: 3,
+  read: 4,
+};
+
 export async function listMessages(peerId: string): Promise<StoredMessage[]> {
   const db = await getDb();
   const rows = await db.getAllAsync<{
@@ -411,6 +398,7 @@ export async function listMessages(peerId: string): Promise<StoredMessage[]> {
     reply_to_id: string | null;
     reply_preview: string | null;
     media_id: string | null;
+    media_kind: MediaKind | null;
     status: StoredMessage['status'];
     created_at: number;
   }>('SELECT * FROM messages WHERE peer_id = ? ORDER BY created_at ASC', [peerId]);
@@ -424,20 +412,33 @@ export async function listMessages(peerId: string): Promise<StoredMessage[]> {
     replyToId: r.reply_to_id,
     replyPreview: r.reply_preview,
     mediaId: r.media_id,
+    mediaKind: r.media_kind ?? null,
     status: r.status,
     createdAt: r.created_at,
   }));
+}
+
+export async function listPendingOutgoingMessages(peerId: string): Promise<StoredMessage[]> {
+  const all = await listMessages(peerId);
+  return all.filter((m) => m.direction === 'sent' && (m.status === 'pending' || m.status === 'failed'));
 }
 
 export async function saveMessage(msg: StoredMessage): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO messages (
-      id, peer_id, sender_id, direction, text, reply_to_id, reply_preview, media_id, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, peer_id, sender_id, direction, text, reply_to_id, reply_preview, media_id, media_kind, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       text = excluded.text,
-      status = excluded.status`,
+      media_id = COALESCE(excluded.media_id, messages.media_id),
+      media_kind = COALESCE(excluded.media_kind, messages.media_kind),
+      status = CASE
+        WHEN excluded.status = 'read' THEN 'read'
+        WHEN excluded.status = 'delivered' AND messages.status NOT IN ('read') THEN 'delivered'
+        WHEN excluded.status = 'sent' AND messages.status NOT IN ('read', 'delivered') THEN 'sent'
+        ELSE messages.status
+      END`,
     [
       msg.id,
       msg.peerId,
@@ -447,6 +448,7 @@ export async function saveMessage(msg: StoredMessage): Promise<void> {
       msg.replyToId,
       msg.replyPreview,
       msg.mediaId,
+      msg.mediaKind ?? null,
       msg.status,
       msg.createdAt,
     ],
@@ -458,6 +460,12 @@ export async function updateMessageStatus(
   status: StoredMessage['status'],
 ): Promise<void> {
   const db = await getDb();
+  const row = await db.getFirstAsync<{ status: StoredMessage['status'] }>(
+    'SELECT status FROM messages WHERE id = ?',
+    [id],
+  );
+  if (!row) return;
+  if (STATUS_RANK[status] <= STATUS_RANK[row.status] && status !== 'failed') return;
   await db.runAsync('UPDATE messages SET status = ? WHERE id = ?', [status, id]);
 }
 
@@ -479,6 +487,7 @@ export async function listMediaItems(): Promise<StoredMediaItem[]> {
     saved: number;
     favourite: number;
     source: StoredMediaItem['source'];
+    direction: MediaDirection;
     created_at: number;
   }>('SELECT * FROM media_items ORDER BY created_at DESC');
 
@@ -492,6 +501,7 @@ export async function listMediaItems(): Promise<StoredMediaItem[]> {
     saved: r.saved === 1,
     favourite: r.favourite === 1,
     source: r.source,
+    direction: r.direction || 'local',
     createdAt: r.created_at,
   }));
 }
@@ -500,12 +510,13 @@ export async function saveMediaItem(item: StoredMediaItem): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO media_items (
-      id, kind, uri, title, mime_type, size_bytes, saved, favourite, source, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, kind, uri, title, mime_type, size_bytes, saved, favourite, source, direction, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       saved = excluded.saved,
       favourite = excluded.favourite,
-      title = excluded.title`,
+      title = excluded.title,
+      direction = excluded.direction`,
     [
       item.id,
       item.kind,
@@ -516,6 +527,7 @@ export async function saveMediaItem(item: StoredMediaItem): Promise<void> {
       item.saved ? 1 : 0,
       item.favourite ? 1 : 0,
       item.source,
+      item.direction,
       item.createdAt,
     ],
   );
@@ -533,7 +545,11 @@ export async function toggleMediaFlag(
 
 export async function deleteMediaItem(id: string): Promise<void> {
   const db = await getDb();
+  const row = await db.getFirstAsync<{ uri: string }>('SELECT uri FROM media_items WHERE id = ?', [id]);
   await db.runAsync('DELETE FROM media_items WHERE id = ?', [id]);
+  if (row?.uri) {
+    await deleteVaultFile(row.uri);
+  }
 }
 
 export async function listCalls(): Promise<StoredCall[]> {

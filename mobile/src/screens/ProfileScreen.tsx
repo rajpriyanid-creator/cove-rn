@@ -93,7 +93,13 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     setHealthStatus(null);
     try {
       await ensureRelaySession(cleanUrl);
-      if (cleanUrl) setHealthStatus('Connected & registered');
+      if (cleanUrl) {
+        setHealthStatus(
+          relayClient.connectionState === 'connected'
+            ? 'Connected'
+            : 'Registered · connecting...',
+        );
+      }
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       await load();
       onProfileChanged?.();
@@ -244,7 +250,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
           <TextInput
             value={serverUrl}
             onChangeText={setServerUrl}
-            placeholder="https://your-relay.onrender.com"
+            placeholder="https://cove-rn.onrender.com"
             placeholderTextColor={colors.textMuted}
             autoCapitalize="none"
             autoCorrect={false}
@@ -335,7 +341,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
             <View style={styles.statBox}>
               <Text style={styles.statLabel}>ENCRYPTION</Text>
               <Text style={styles.statValue}>
-                {secStatus?.cipherActive ? 'AES-256 Active' : 'Hardware Key'}
+                {secStatus?.cipherActive ? 'AES-256 Active' : secStatus?.cipherVersion ?? 'Checking...'}
               </Text>
             </View>
             <View style={styles.statBox}>

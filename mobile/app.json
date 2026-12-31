@@ -2,7 +2,7 @@
   "expo": {
     "name": "Cove",
     "slug": "cove-private-messenger",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#000000",
@@ -13,11 +13,15 @@
       "backgroundColor": "#000000",
       "resizeMode": "contain"
     },
+    "extra": {
+      "defaultServerUrl": "https://cove-rn.onrender.com"
+    },
     "android": {
       "package": "app.cove.messenger",
-      "versionCode": 2,
+      "versionCode": 3,
       "backgroundColor": "#000000",
       "allowBackup": false,
+      "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#000000"
@@ -28,6 +32,7 @@
         "android.permission.MODIFY_AUDIO_SETTINGS",
         "android.permission.INTERNET",
         "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CHANGE_NETWORK_STATE",
         "android.permission.BLUETOOTH",
         "android.permission.BLUETOOTH_CONNECT",
         "android.permission.WAKE_LOCK"
@@ -48,6 +53,13 @@
           "useSQLCipher": true
         }
       ],
+      [
+        "expo-video",
+        {
+          "supportsBackgroundPlayback": false,
+          "supportsPictureInPicture": false
+        }
+      ],
       "@config-plugins/react-native-webrtc",
       [
         "expo-build-properties",
@@ -56,7 +68,7 @@
             "kotlinVersion": "1.9.25",
             "enableProguardInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
-            "extraProguardRules": "-keep class net.zetetic.** { *; }\n-keep class net.sqlcipher.** { *; }\n-keep class org.webrtc.** { *; }\n-dontwarn org.webrtc.**\n-keep class com.oney.WebRTCModule.** { *; }"
+            "extraProguardRules": "-keep class net.zetetic.** { *; }\n-keep class net.sqlcipher.** { *; }\n-keep class org.webrtc.** { *; }\n-dontwarn org.webrtc.**\n-keep class com.oney.WebRTCModule.** { *; }\n-keep class expo.modules.video.** { *; }\n-keep class androidx.media3.** { *; }"
           }
         }
       ]
