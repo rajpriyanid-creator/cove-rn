@@ -7,3 +7,8 @@ services:
     buildCommand: npm install --omit=dev
     startCommand: npm start
     healthCheckPath: /api/health
+    envVars:
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false

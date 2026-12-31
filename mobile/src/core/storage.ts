@@ -4,6 +4,12 @@ import * as SQLite from 'expo-sqlite';
 import { deleteVaultFile } from './media';
 
 export const DEFAULT_SERVER_URL = 'https://cove-rn.onrender.com';
+export const DEFAULT_TURN_URLS = [
+  'turn:global.relay.metered.ca:80',
+  'turn:global.relay.metered.ca:80?transport=tcp',
+  'turn:global.relay.metered.ca:443',
+  'turns:global.relay.metered.ca:443?transport=tcp',
+];
 
 export type MediaKind = 'photo' | 'video' | 'audio';
 export type MediaDirection = 'sent' | 'received' | 'local';
@@ -102,6 +108,8 @@ const SECURE_KEYS = {
   displayName: 'cove_display_name',
   serverUrl: 'cove_server_url',
   fingerprint: 'cove_fingerprint',
+  turnUsername: 'cove_turn_username',
+  turnCredential: 'cove_turn_credential',
 } as const;
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -290,6 +298,24 @@ export async function saveProfileField(
   } else {
     await SecureStore.setItemAsync(key, value, SECURE_STORE_OPTIONS);
   }
+}
+
+export async function loadTurnCredentials(): Promise<{ username: string; credential: string }> {
+  const [username, credential] = await Promise.all([
+    SecureStore.getItemAsync(SECURE_KEYS.turnUsername, SECURE_STORE_OPTIONS),
+    SecureStore.getItemAsync(SECURE_KEYS.turnCredential, SECURE_STORE_OPTIONS),
+  ]);
+  return {
+    username: (username ?? '').trim(),
+    credential: (credential ?? '').trim(),
+  };
+}
+
+export async function saveTurnCredentials(username: string, credential: string): Promise<void> {
+  await Promise.all([
+    saveProfileField('turnUsername', username.trim()),
+    saveProfileField('turnCredential', credential.trim()),
+  ]);
 }
 
 export async function loadSettings(): Promise<AppSettings> {

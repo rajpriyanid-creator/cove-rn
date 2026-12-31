@@ -19,7 +19,7 @@ import {
   RTCSessionDescription,
 } from 'react-native-webrtc';
 import { relayClient, SignalPayload } from './relay';
-import { generateId, saveCall } from './storage';
+import { DEFAULT_TURN_URLS, generateId, loadTurnCredentials, saveCall } from './storage';
 
 export type ActiveCallPhase = 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
 
@@ -129,7 +129,20 @@ class CoveWebRtcManager {
   }
 
   private async ensurePeerConnection(peerId: string, callId: string, gen: number): Promise<RTCPeerConnection> {
-    const { iceServers, hasTurn } = await relayClient.fetchIceServers();
+    const [{ iceServers: serverIce, hasTurn: serverHasTurn }, localTurn] = await Promise.all([
+      relayClient.fetchIceServers(),
+      loadTurnCredentials(),
+    ]);
+    const iceServers = [...serverIce];
+    let hasTurn = serverHasTurn;
+    if (localTurn.username && localTurn.credential) {
+      iceServers.push({
+        urls: DEFAULT_TURN_URLS,
+        username: localTurn.username,
+        credential: localTurn.credential,
+      });
+      hasTurn = true;
+    }
     if (this.isStale(gen, callId)) {
       throw new Error('Call cancelled');
     }

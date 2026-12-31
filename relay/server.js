@@ -383,6 +383,9 @@ app.delete('/api/media/:blobId', authMiddleware, (req, res) => {
   res.json({ ok: true });
 });
 
+const DEFAULT_TURN_URLS =
+  'turn:global.relay.metered.ca:80,turn:global.relay.metered.ca:80?transport=tcp,turn:global.relay.metered.ca:443,turns:global.relay.metered.ca:443?transport=tcp';
+
 app.get('/api/ice-servers', authMiddleware, (_req, res) => {
   const iceServers = [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -395,11 +398,12 @@ app.get('/api/ice-servers', authMiddleware, (_req, res) => {
     const credential = crypto.createHmac('sha1', process.env.TURN_SECRET).update(username).digest('base64');
     iceServers.push({ urls: process.env.TURN_URL, username, credential });
     hasTurn = true;
-  } else if (process.env.TURN_URLS && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+  } else if (process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+    const rawUrls = process.env.TURN_URLS || DEFAULT_TURN_URLS;
     iceServers.push({
-      urls: process.env.TURN_URLS.split(',').map((s) => s.trim()).filter(Boolean),
-      username: process.env.TURN_USERNAME,
-      credential: process.env.TURN_CREDENTIAL,
+      urls: rawUrls.split(',').map((s) => s.trim()).filter(Boolean),
+      username: process.env.TURN_USERNAME.trim(),
+      credential: process.env.TURN_CREDENTIAL.trim(),
     });
     hasTurn = true;
   }
