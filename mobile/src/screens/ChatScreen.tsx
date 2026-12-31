@@ -13,6 +13,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Audio } from 'expo-av';
 import * as Haptics from 'expo-haptics';
 import {
   Camera,
@@ -20,16 +21,20 @@ import {
   CheckCheck,
   KeyRound,
   Lock,
+  Mic,
   Phone,
   Play,
   RotateCw,
   Send,
   Server,
   ShieldCheck,
+  Trash2,
   Video,
   X,
 } from 'lucide-react-native';
 import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
+import { VoiceNoteBubble } from '../components/VoiceNoteBubble';
+import { persistMediaToVault } from '../core/media';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
 import {
   ensureRelaySession,
@@ -46,6 +51,7 @@ import {
   loadSettings,
   LocalProfile,
   PairedPeer,
+  saveMediaItem,
   saveMessage,
   StoredMessage,
 } from '../core/storage';
@@ -81,8 +87,12 @@ export function ChatScreen({
   const insets = useSafeAreaInsets();
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recordingRef = useRef<Audio.Recording | null>(null);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const draftInitRef = useRef(false);
   const [hydrated, setHydrated] = useState(false);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceSec, setVoiceSec] = useState(0);
   const [profile, setProfile] = useState<LocalProfile | null>(null);
   const [settings, setSettings] = useState<AppSettings>({
     screenshotProtection: true,
@@ -148,6 +158,11 @@ export function ChatScreen({
   useEffect(() => {
     return () => {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      if (recTimerRef.current) clearInterval(recTimerRef.current);
+      if (recordingRef.current) {
+        recordingRef.current.stopAndUnloadAsync().catch(() => {});
+        recordingRef.current = null;
+      }
     };
   }, []);
 
@@ -391,6 +406,118 @@ export function ChatScreen({
     }
   };
 
+  const formatRecTime = (sec: number): string => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+
+  const stopRecTimer = () => {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+  };
+
+  const handleStartVoice = async () => {
+    if (!peer || !profile || isRecordingVoice) return;
+    try {
+      const perm = await Audio.requestPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Microphone needed', 'Allow microphone access to record voice messages.');
+        return;
+      }
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: true,
+        playsInSilentModeIOS: true,
+      });
+      const { recording } = await Audio.Recording.createAsync(
+        Audio.RecordingOptionsPresets.HIGH_QUALITY,
+      );
+      recordingRef.current = recording;
+      setVoiceSec(0);
+      setIsRecordingVoice(true);
+      recTimerRef.current = setInterval(() => setVoiceSec((s) => s + 1), 1000);
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    } catch (err) {
+      stopRecTimer();
+      setIsRecordingVoice(false);
+      Alert.alert('Recording error', err instanceof Error ? err.message : 'Could not start recording');
+    }
+  };
+
+  const handleCancelVoice = async () => {
+    stopRecTimer();
+    const rec = recordingRef.current;
+    recordingRef.current = null;
+    setIsRecordingVoice(false);
+    setVoiceSec(0);
+    if (rec) {
+      await rec.stopAndUnloadAsync().catch(() => {});
+    }
+  };
+
+  const handleSendVoice = async () => {
+    const rec = recordingRef.current;
+    const duration = voiceSec;
+    stopRecTimer();
+    recordingRef.current = null;
+    setIsRecordingVoice(false);
+    setVoiceSec(0);
+    if (!rec || !peer || !profile) return;
+
+    try {
+      await rec.stopAndUnloadAsync();
+      const rawUri = rec.getURI();
+      if (!rawUri) return;
+
+      const mediaId = await generateId('media');
+      const stored = await persistMediaToVault(rawUri, mediaId, 'audio', 'audio/m4a');
+      const title = `Voice note · ${formatRecTime(duration)}`;
+      await saveMediaItem({
+        id: mediaId,
+        kind: 'audio',
+        uri: stored.uri,
+        title,
+        mimeType: 'audio/m4a',
+        sizeBytes: stored.sizeBytes,
+        saved: false,
+        favourite: false,
+        source: 'chat',
+        direction: 'sent',
+        createdAt: Date.now(),
+      });
+
+      const msg: StoredMessage = {
+        id: await generateId('msg'),
+        peerId: peer.deviceId,
+        senderId: profile.deviceId,
+        direction: 'sent',
+        text: title,
+        replyToId: replyTarget?.id ?? null,
+        replyPreview: replyTarget?.text.slice(0, 60) ?? null,
+        mediaId: stored.uri,
+        mediaKind: 'audio',
+        status: 'pending',
+        createdAt: Date.now(),
+      };
+
+      setReplyTarget(null);
+      await saveMessage(msg);
+      setMessages((prev) => [...prev, msg]);
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+
+      try {
+        const status = await sendEncryptedMessage(peer, msg, 'snap', 'audio');
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
+      } catch {
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
+      }
+    } catch (err) {
+      Alert.alert('Voice error', err instanceof Error ? err.message : 'Could not send voice note');
+    }
+  };
+
   const renderMessage = useCallback(
     ({ item }: { item: StoredMessage }) => {
       const isSent = item.direction === 'sent';
@@ -421,31 +548,35 @@ export function ChatScreen({
             )}
 
             {hasMedia && item.mediaId ? (
-              <Pressable
-                onPress={() =>
-                  setViewerMedia({
-                    uri: item.mediaId as string,
-                    kind: isVideo ? 'video' : 'photo',
-                    title: item.text || (isVideo ? 'Video Snap' : 'Photo Snap'),
-                  })
-                }
-                style={styles.mediaPreviewBox}
-              >
-                {isVideo ? (
-                  <View style={styles.videoTile}>
-                    <View style={styles.playCircle}>
-                      <Play size={22} color={colors.accentText} fill={colors.accentText} />
+              item.mediaKind === 'audio' ? (
+                <VoiceNoteBubble uri={item.mediaId} label={item.text} />
+              ) : (
+                <Pressable
+                  onPress={() =>
+                    setViewerMedia({
+                      uri: item.mediaId as string,
+                      kind: isVideo ? 'video' : 'photo',
+                      title: item.text || (isVideo ? 'Video Snap' : 'Photo Snap'),
+                    })
+                  }
+                  style={styles.mediaPreviewBox}
+                >
+                  {isVideo ? (
+                    <View style={styles.videoTile}>
+                      <View style={styles.playCircle}>
+                        <Play size={22} color={colors.accentText} fill={colors.accentText} />
+                      </View>
+                      <Text style={styles.videoLabel}>Tap to play video</Text>
                     </View>
-                    <Text style={styles.videoLabel}>Tap to play video</Text>
-                  </View>
-                ) : (
-                  <Image
-                    source={{ uri: item.mediaId }}
-                    style={styles.photoThumb}
-                    resizeMode="cover"
-                  />
-                )}
-              </Pressable>
+                  ) : (
+                    <Image
+                      source={{ uri: item.mediaId }}
+                      style={styles.photoThumb}
+                      resizeMode="cover"
+                    />
+                  )}
+                </Pressable>
+              )
             ) : (
               <Text style={styles.msgText}>{item.text}</Text>
             )}
@@ -672,33 +803,63 @@ export function ChatScreen({
           )}
 
           <View style={styles.composer}>
-            <Pressable
-              onPress={onOpenSnap}
-              style={({ pressed }) => [styles.composerIconBtn, pressed && styles.pressed]}
-              accessibilityLabel="Open camera"
-            >
-              <Camera size={18} color={colors.textPrimary} />
-            </Pressable>
-            <TextInput
-              value={draft}
-              onChangeText={handleDraftChange}
-              placeholder="Message..."
-              placeholderTextColor={colors.textMuted}
-              multiline
-              style={styles.input}
-            />
-            <Pressable
-              onPress={handleSend}
-              disabled={!draft.trim()}
-              style={({ pressed }) => [
-                styles.sendBtn,
-                !draft.trim() && styles.sendBtnDisabled,
-                pressed && styles.pressed,
-              ]}
-              accessibilityLabel="Send message"
-            >
-              <Send size={16} color={colors.accentText} />
-            </Pressable>
+            {isRecordingVoice ? (
+              <>
+                <Pressable
+                  onPress={handleCancelVoice}
+                  style={({ pressed }) => [styles.cancelVoiceBtn, pressed && styles.pressed]}
+                  accessibilityLabel="Cancel voice message"
+                >
+                  <Trash2 size={18} color={colors.danger} />
+                </Pressable>
+                <View style={styles.recordingBar}>
+                  <View style={styles.recDot} />
+                  <Text style={styles.recText}>Recording {formatRecTime(voiceSec)}</Text>
+                </View>
+                <Pressable
+                  onPress={handleSendVoice}
+                  style={({ pressed }) => [styles.sendBtn, pressed && styles.pressed]}
+                  accessibilityLabel="Send voice message"
+                >
+                  <Send size={16} color={colors.accentText} />
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <Pressable
+                  onPress={onOpenSnap}
+                  style={({ pressed }) => [styles.composerIconBtn, pressed && styles.pressed]}
+                  accessibilityLabel="Open camera"
+                >
+                  <Camera size={18} color={colors.textPrimary} />
+                </Pressable>
+                <TextInput
+                  value={draft}
+                  onChangeText={handleDraftChange}
+                  placeholder="Message..."
+                  placeholderTextColor={colors.textMuted}
+                  multiline
+                  style={styles.input}
+                />
+                {draft.trim() ? (
+                  <Pressable
+                    onPress={handleSend}
+                    style={({ pressed }) => [styles.sendBtn, pressed && styles.pressed]}
+                    accessibilityLabel="Send message"
+                  >
+                    <Send size={16} color={colors.accentText} />
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    onPress={handleStartVoice}
+                    style={({ pressed }) => [styles.composerIconBtn, pressed && styles.pressed]}
+                    accessibilityLabel="Record voice message"
+                  >
+                    <Mic size={18} color={colors.textPrimary} />
+                  </Pressable>
+                )}
+              </>
+            )}
           </View>
         </>
       )}
@@ -1168,6 +1329,40 @@ const styles = StyleSheet.create({
   },
   sendBtnDisabled: {
     opacity: 0.35,
+  },
+  cancelVoiceBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.sm,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: 'rgba(220, 38, 38, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  recordingBar: {
+    flex: 1,
+    height: 40,
+    borderRadius: radius.sm,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+  },
+  recDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radius.full,
+    backgroundColor: colors.danger,
+  },
+  recText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textPrimary,
+    fontVariant: ['tabular-nums'],
   },
   modalBackdrop: {
     flex: 1,

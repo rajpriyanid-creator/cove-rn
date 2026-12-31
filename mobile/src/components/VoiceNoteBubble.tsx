@@ -1,0 +1,160 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Audio, AVPlaybackStatus } from 'expo-av';
+import { Pause, Play } from 'lucide-react-native';
+import { colors, radius, spacing } from '../theme/colors';
+
+function formatMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function VoiceNoteBubble({
+  uri,
+  label,
+  wide = false,
+}: {
+  uri: string;
+  label?: string;
+  wide?: boolean;
+}) {
+  const soundRef = useRef<Audio.Sound | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [positionMs, setPositionMs] = useState(0);
+  const [durationMs, setDurationMs] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      const s = soundRef.current;
+      soundRef.current = null;
+      if (s) {
+        s.unloadAsync().catch(() => {});
+      }
+    };
+  }, [uri]);
+
+  const onStatus = (status: AVPlaybackStatus) => {
+    if (!status.isLoaded) return;
+    setPositionMs(status.positionMillis ?? 0);
+    setDurationMs(status.durationMillis ?? 0);
+    setPlaying(status.isPlaying);
+    if (status.didJustFinish) {
+      setPlaying(false);
+      setPositionMs(0);
+      soundRef.current?.setPositionAsync(0).catch(() => {});
+    }
+  };
+
+  const toggle = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: false,
+        playsInSilentModeIOS: true,
+        shouldDuckAndroid: true,
+      });
+
+      if (!soundRef.current) {
+        const { sound } = await Audio.Sound.createAsync(
+          { uri },
+          { shouldPlay: true },
+          onStatus,
+        );
+        soundRef.current = sound;
+      } else if (playing) {
+        await soundRef.current.pauseAsync();
+      } else {
+        await soundRef.current.playAsync();
+      }
+    } catch {
+      setPlaying(false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const progress = durationMs > 0 ? Math.min(1, positionMs / durationMs) : 0;
+
+  return (
+    <View style={[styles.wrap, wide && styles.wrapWide]}>
+      <Pressable
+        onPress={toggle}
+        style={({ pressed }) => [styles.playBtn, pressed && styles.pressed]}
+        accessibilityLabel={playing ? 'Pause voice message' : 'Play voice message'}
+      >
+        {playing ? (
+          <Pause size={15} color={colors.accentText} fill={colors.accentText} />
+        ) : (
+          <Play size={15} color={colors.accentText} fill={colors.accentText} />
+        )}
+      </Pressable>
+
+      <View style={styles.trackArea}>
+        <View style={styles.barTrack}>
+          <View style={[styles.barFill, { width: `${Math.round(progress * 100)}%` }]} />
+        </View>
+        <View style={styles.metaRow}>
+          <Text style={styles.metaText} numberOfLines={1}>
+            {durationMs > 0 ? formatMs(playing ? positionMs : durationMs) : label || 'Voice note'}
+          </Text>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    width: 210,
+    paddingHorizontal: spacing.xs,
+    paddingVertical: spacing.xs,
+  },
+  wrapWide: {
+    width: '100%',
+    maxWidth: 320,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
+  },
+  playBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: radius.full,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  trackArea: {
+    flex: 1,
+    gap: 5,
+  },
+  barTrack: {
+    height: 4,
+    borderRadius: radius.full,
+    backgroundColor: colors.borderStrong,
+    overflow: 'hidden',
+  },
+  barFill: {
+    height: '100%',
+    backgroundColor: colors.accent,
+  },
+  metaRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  metaText: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: colors.textSecondary,
+    fontVariant: ['tabular-nums'],
+  },
+  pressed: {
+    opacity: 0.78,
+  },
+});

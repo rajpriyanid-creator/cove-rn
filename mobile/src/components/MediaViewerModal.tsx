@@ -3,6 +3,7 @@ import { Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { Bookmark, Heart, Trash2, X } from 'lucide-react-native';
+import { VoiceNoteBubble } from './VoiceNoteBubble';
 import { MediaKind } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
 
@@ -57,8 +58,9 @@ export function MediaViewerModal({
             <Image source={{ uri: media.uri }} style={styles.media} resizeMode="contain" />
           ) : (
             <View style={styles.audioBox}>
-              <Text style={styles.audioLabel}>Audio file</Text>
-              <Text style={styles.audioTitle}>{media.title || 'Voice / Audio'}</Text>
+              <Text style={styles.audioLabel}>Voice / Audio</Text>
+              <Text style={styles.audioTitle}>{media.title || 'Audio file'}</Text>
+              <VoiceNoteBubble uri={media.uri} label="Tap to play" wide />
             </View>
           )}
         </View>

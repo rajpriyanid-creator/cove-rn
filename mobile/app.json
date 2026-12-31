@@ -2,7 +2,7 @@
   "expo": {
     "name": "Cove",
     "slug": "cove-private-messenger",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#000000",
@@ -18,7 +18,7 @@
     },
     "android": {
       "package": "app.cove.messenger",
-      "versionCode": 3,
+      "versionCode": 4,
       "backgroundColor": "#000000",
       "allowBackup": false,
       "softwareKeyboardLayoutMode": "resize",
@@ -60,6 +60,12 @@
           "supportsPictureInPicture": false
         }
       ],
+      [
+        "expo-av",
+        {
+          "microphonePermission": "Allow Cove to record voice messages."
+        }
+      ],
       "@config-plugins/react-native-webrtc",
       [
         "expo-build-properties",
@@ -68,7 +74,7 @@
             "kotlinVersion": "1.9.25",
             "enableProguardInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
-            "extraProguardRules": "-keep class net.zetetic.** { *; }\n-keep class net.sqlcipher.** { *; }\n-keep class org.webrtc.** { *; }\n-dontwarn org.webrtc.**\n-keep class com.oney.WebRTCModule.** { *; }\n-keep class expo.modules.video.** { *; }\n-keep class androidx.media3.** { *; }"
+            "extraProguardRules": "-keep class net.zetetic.** { *; }\n-keep class net.sqlcipher.** { *; }\n-keep class org.webrtc.** { *; }\n-dontwarn org.webrtc.**\n-keep class com.oney.WebRTCModule.** { *; }\n-keep class expo.modules.video.** { *; }\n-keep class androidx.media3.** { *; }\n-keep class expo.modules.av.** { *; }\n-keepclassmembers class expo.modules.av.video.VideoViewWrapper { *; }"
           }
         }
       ]
