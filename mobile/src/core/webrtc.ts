@@ -274,7 +274,7 @@ class CoveWebRtcManager {
       const pc = await this.ensurePeerConnection(params.peerId, callId, gen);
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
-      const offer = await pc.createOffer();
+      const offer = await pc.createOffer({});
       if (this.isStale(gen, callId)) return;
       await pc.setLocalDescription(offer);
 
