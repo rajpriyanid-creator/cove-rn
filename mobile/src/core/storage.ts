@@ -20,6 +20,10 @@ export interface PairedPeer {
   safetyNumber: string;
   pairedAt: number;
   lastSeenAt: number | null;
+  conversationId: string | null;
+  ecdhPublicJwk: string | null;
+  ecdsaPublicJwk: string | null;
+  fingerprint: string | null;
 }
 
 export interface StoredMessage {
@@ -155,7 +159,11 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           display_name TEXT NOT NULL,
           safety_number TEXT NOT NULL,
           paired_at INTEGER NOT NULL,
-          last_seen_at INTEGER
+          last_seen_at INTEGER,
+          conversation_id TEXT,
+          ecdh_public_jwk TEXT,
+          ecdsa_public_jwk TEXT,
+          fingerprint TEXT
         );
         CREATE TABLE IF NOT EXISTS messages (
           id TEXT PRIMARY KEY NOT NULL,
@@ -200,6 +208,16 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           value TEXT NOT NULL
         );
       `);
+      // Safe schema upgrade for existing installs
+      for (const col of [
+        'conversation_id TEXT',
+        'ecdh_public_jwk TEXT',
+        'ecdsa_public_jwk TEXT',
+        'fingerprint TEXT',
+      ]) {
+        await db.execAsync(`ALTER TABLE paired_peers ADD COLUMN ${col};`).catch(() => {});
+      }
+
       return db;
     })();
   }
@@ -328,6 +346,10 @@ export async function getPrimaryPeer(): Promise<PairedPeer | null> {
     safety_number: string;
     paired_at: number;
     last_seen_at: number | null;
+    conversation_id: string | null;
+    ecdh_public_jwk: string | null;
+    ecdsa_public_jwk: string | null;
+    fingerprint: string | null;
   }>('SELECT * FROM paired_peers ORDER BY paired_at DESC LIMIT 1');
   if (!row) return null;
   return {
@@ -336,19 +358,40 @@ export async function getPrimaryPeer(): Promise<PairedPeer | null> {
     safetyNumber: row.safety_number,
     pairedAt: row.paired_at,
     lastSeenAt: row.last_seen_at,
+    conversationId: row.conversation_id ?? null,
+    ecdhPublicJwk: row.ecdh_public_jwk ?? null,
+    ecdsaPublicJwk: row.ecdsa_public_jwk ?? null,
+    fingerprint: row.fingerprint ?? null,
   };
 }
 
 export async function upsertPeer(peer: PairedPeer): Promise<void> {
   const db = await getDb();
   await db.runAsync(
-    `INSERT INTO paired_peers (device_id, display_name, safety_number, paired_at, last_seen_at)
-     VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO paired_peers (
+       device_id, display_name, safety_number, paired_at, last_seen_at,
+       conversation_id, ecdh_public_jwk, ecdsa_public_jwk, fingerprint
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(device_id) DO UPDATE SET
        display_name = excluded.display_name,
        safety_number = excluded.safety_number,
-       last_seen_at = excluded.last_seen_at`,
-    [peer.deviceId, peer.displayName, peer.safetyNumber, peer.pairedAt, peer.lastSeenAt],
+       last_seen_at = excluded.last_seen_at,
+       conversation_id = COALESCE(excluded.conversation_id, paired_peers.conversation_id),
+       ecdh_public_jwk = COALESCE(excluded.ecdh_public_jwk, paired_peers.ecdh_public_jwk),
+       ecdsa_public_jwk = COALESCE(excluded.ecdsa_public_jwk, paired_peers.ecdsa_public_jwk),
+       fingerprint = COALESCE(excluded.fingerprint, paired_peers.fingerprint)`,
+    [
+      peer.deviceId,
+      peer.displayName,
+      peer.safetyNumber,
+      peer.pairedAt,
+      peer.lastSeenAt,
+      peer.conversationId,
+      peer.ecdhPublicJwk,
+      peer.ecdsaPublicJwk,
+      peer.fingerprint,
+    ],
   );
 }
 

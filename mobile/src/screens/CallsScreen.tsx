@@ -17,13 +17,12 @@ import {
   Video,
 } from 'lucide-react-native';
 import {
-  generateId,
   getPrimaryPeer,
   listCalls,
   PairedPeer,
-  saveCall,
   StoredCall,
 } from '../core/storage';
+import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
 
 function formatDuration(sec: number): string {
@@ -42,7 +41,7 @@ function formatTime(ts: number): string {
   return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-export function CallsScreen() {
+export function CallsScreen({ refreshToken = 0 }: { refreshToken?: number }) {
   const insets = useSafeAreaInsets();
   const [calls, setCalls] = useState<StoredCall[]>([]);
   const [peer, setPeer] = useState<PairedPeer | null>(null);
@@ -55,38 +54,26 @@ export function CallsScreen() {
 
   useEffect(() => {
     loadData();
-  }, [loadData]);
+  }, [loadData, refreshToken]);
 
   const startCall = useCallback(
     async (kind: 'audio' | 'video') => {
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       if (!peer) {
-        Alert.alert(
-          'Pair a device first',
-          'Open Chat to pair with your contact before placing a call.',
-        );
+        Alert.alert('Pair a contact', 'Pair with your contact in Chat to place a call.');
         return;
       }
-
-      const entry: StoredCall = {
-        id: await generateId('call'),
-        peerId: peer.deviceId,
-        peerName: peer.displayName,
-        kind,
-        direction: 'outgoing',
-        status: 'outgoing',
-        durationSec: 0,
-        createdAt: Date.now(),
-      };
-      await saveCall(entry);
-      await loadData();
-
-      Alert.alert(
-        `${kind === 'video' ? 'Video' : 'Audio'} call logged`,
-        'Live native WebRTC media requires react-native-webrtc inside a custom dev build. Use the Cove web/PWA app for live calls right now.',
-      );
+      try {
+        await webrtcCallManager.startOutgoingCall({
+          peerId: peer.deviceId,
+          peerName: peer.displayName,
+          kind,
+        });
+      } catch (err) {
+        Alert.alert('Unable to start call', err instanceof Error ? err.message : 'Connection error');
+      }
     },
-    [peer, loadData],
+    [peer],
   );
 
   const renderCall = useCallback(
@@ -137,7 +124,7 @@ export function CallsScreen() {
         <View>
           <Text style={styles.title}>Calls</Text>
           <Text style={styles.subtitle}>
-            {peer ? `Ready for ${peer.displayName}` : 'No paired contact'}
+            {peer ? peer.displayName : 'No paired contact'}
           </Text>
         </View>
         <View style={styles.headerActions}>
@@ -172,9 +159,9 @@ export function CallsScreen() {
             <View style={styles.emptyIconWrap}>
               <Phone size={24} color={colors.textPrimary} />
             </View>
-            <Text style={styles.emptyTitle}>No call history</Text>
+            <Text style={styles.emptyTitle}>No recent calls</Text>
             <Text style={styles.emptyBody}>
-              Call logs stay encrypted locally on this device.
+              Start an encrypted audio or video call anytime.
             </Text>
           </View>
         }

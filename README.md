@@ -1,21 +1,16 @@
-# Cove — Mobile (React Native / Expo SDK 52)
+# Cove — Private Mobile Messenger (React Native / Expo SDK 52)
 
-Standalone Android mobile app built with **Expo SDK 52 + React Native 0.76**, pure OLED black UI, **SQLCipher AES-256** (`expo-sqlite`) keyed via **Android Keystore** (`expo-secure-store`), `FLAG_SECURE` screen capture blocking, and ProGuard/R8 shrinking.
+Standalone Android mobile app with:
+- **Real E2EE (`@noble/curves` + `@noble/ciphers` + `@noble/hashes`):** NIST P-256 ECDH, ECDSA-SHA256 signatures, HKDF-SHA256, and AES-256-GCM envelopes (keys stored exclusively in Android Keystore).
+- **Live 1:1 WebRTC Calls (`react-native-webrtc`):** DTLS-SRTP audio & video with full-screen OLED call overlay.
+- **Encrypted Local Storage:** SQLCipher AES-256 (`expo-sqlite`) + `FLAG_SECURE` screen capture blocking.
+- **Swipeable Bottom Tabs:** Native Android horizontal swipe gestures (`Calls ⇄ Snap ⇄ Chat ⇄ Vault ⇄ Profile`).
+- **Auto-Registration & Inline Server Setup:** Connects and registers automatically with zero manual token steps.
 
-## Build APK (Lowest Data — GitHub Actions)
+## 1. Deploy Free Relay (`relay/`)
 
-Workflow: [`.github/workflows/build-react-native-apk.yml`](.github/workflows/build-react-native-apk.yml)
+See [`relay/README.md`](relay/README.md) — 1-click free deploy on Render (`rootDir: relay`).
 
-1. Push changes under `mobile/` (or trigger **Run workflow** manually in **Actions → Build Cove React Native APK**).
-2. Download artifact **`Cove-ReactNative-OLED-APK`** (`app-release.apk`, single-ABI `arm64-v8a`).
+## 2. Build APK (GitHub Actions)
 
-See [`docs/REACT_NATIVE_APK_GUIDE.md`](docs/REACT_NATIVE_APK_GUIDE.md) for local/EAS build options and security boundaries.
-
-## Local Development
-
-```bash
-cd mobile
-npm install --legacy-peer-deps
-npx expo prebuild --platform android --clean
-npx expo run:android
-```
+Push changes under `mobile/` (or trigger **Actions → Build Cove React Native APK**) and download **`Cove-ReactNative-OLED-APK`** (`app-release.apk`, single-ABI `arm64-v8a`).

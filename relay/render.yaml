@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: cove-relay
+    runtime: node
+    rootDir: relay
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health

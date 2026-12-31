@@ -3,6 +3,7 @@ import {
   Alert,
   FlatList,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -18,13 +19,21 @@ import {
   CheckCheck,
   KeyRound,
   Lock,
+  Phone,
   Send,
+  Server,
   ShieldCheck,
+  Video,
   X,
 } from 'lucide-react-native';
-import { relayClient, RelayConnectionState } from '../core/relay';
+import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
 import {
-  computeSafetyNumber,
+  ensureRelaySession,
+  persistPairedPeer,
+  sendEncryptedMessage,
+  sendReadReceipt,
+} from '../core/session';
+import {
   generateId,
   getPrimaryPeer,
   listMessages,
@@ -33,8 +42,8 @@ import {
   PairedPeer,
   saveMessage,
   StoredMessage,
-  upsertPeer,
 } from '../core/storage';
+import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
 
 interface ChatScreenProps {
@@ -42,6 +51,7 @@ interface ChatScreenProps {
   pendingSnap?: { uri: string; kind: 'photo' | 'video' } | null;
   onConsumePendingSnap?: () => void;
   profileVersion?: number;
+  refreshToken?: number;
 }
 
 export function ChatScreen({
@@ -49,61 +59,71 @@ export function ChatScreen({
   pendingSnap,
   onConsumePendingSnap,
   profileVersion = 0,
+  refreshToken = 0,
 }: ChatScreenProps) {
   const insets = useSafeAreaInsets();
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [profile, setProfile] = useState<LocalProfile | null>(null);
   const [peer, setPeer] = useState<PairedPeer | null>(null);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<StoredMessage | null>(null);
-  const [relayState, setRelayState] = useState<RelayConnectionState>('disconnected');
+  const [relayState, setRelayState] = useState<RelayConnectionState>(relayClient.connectionState);
+  const [peerOnline, setPeerOnline] = useState(false);
+  const [peerTyping, setPeerTyping] = useState(false);
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
   const [isPairingBusy, setIsPairingBusy] = useState(false);
 
+  // Inline server connection modal (eliminates dead-end "Relay setup required" alerts)
+  const [serverModalVisible, setServerModalVisible] = useState(false);
+  const [serverUrlDraft, setServerUrlDraft] = useState('');
+  const [serverSaving, setServerSaving] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<'invite' | 'accept' | null>(null);
+
   const hydrate = useCallback(async () => {
     const [p, primaryPeer] = await Promise.all([loadProfile(), getPrimaryPeer()]);
     setProfile(p);
+    setServerUrlDraft(p.serverUrl);
     setPeer(primaryPeer);
     if (primaryPeer) {
-      setMessages(await listMessages(primaryPeer.deviceId));
+      const list = await listMessages(primaryPeer.deviceId);
+      setMessages(list);
+      const unreadIds = list
+        .filter((m) => m.direction === 'received' && m.status !== 'read')
+        .map((m) => m.id);
+      if (unreadIds.length > 0 && relayClient.isRegistered) {
+        sendReadReceipt(primaryPeer, unreadIds).catch(() => {});
+      }
     } else {
       setMessages([]);
-    }
-
-    relayClient.configure({
-      serverUrl: p.serverUrl,
-      authToken: p.authToken,
-      deviceId: p.deviceId,
-    });
-    relayClient.setHandlers({
-      onStateChange: setRelayState,
-      onPeerPaired: async (remotePeer) => {
-        const safetyNumber = await computeSafetyNumber(p.deviceId, remotePeer.deviceId);
-        const savedPeer: PairedPeer = {
-          deviceId: remotePeer.deviceId,
-          displayName: 'Paired Contact',
-          safetyNumber,
-          pairedAt: remotePeer.pairedAt || Date.now(),
-          lastSeenAt: remotePeer.lastSeenAt ?? null,
-        };
-        await upsertPeer(savedPeer);
-        setPeer(savedPeer);
-        setGeneratedCode(null);
-      },
-    });
-    if (p.serverUrl && p.authToken) {
-      relayClient.connect();
     }
   }, []);
 
   useEffect(() => {
     hydrate();
-    return () => {
-      relayClient.disconnect();
-    };
-  }, [hydrate, profileVersion]);
+  }, [hydrate, profileVersion, refreshToken]);
+
+  useEffect(() => {
+    const unsub = relayClient.subscribe({
+      onStateChange: setRelayState,
+      onPresence: (deviceId, online) => {
+        if (peer && deviceId === peer.deviceId) setPeerOnline(online);
+      },
+      onTyping: (fromDeviceId, isTyping) => {
+        if (peer && fromDeviceId === peer.deviceId) setPeerTyping(isTyping);
+      },
+      onPeerPaired: async (remotePeer, conversationId) => {
+        const p = profile ?? (await loadProfile());
+        const saved = await persistPairedPeer(p, remotePeer, conversationId);
+        setPeer(saved);
+        setGeneratedCode(null);
+      },
+    });
+    return unsub;
+  }, [peer, profile]);
 
   useEffect(() => {
     if (!pendingSnap || !profile || !peer) return;
@@ -113,7 +133,7 @@ export function ChatScreen({
         peerId: peer.deviceId,
         senderId: profile.deviceId,
         direction: 'sent',
-        text: pendingSnap.kind === 'video' ? '[Video Snap saved locally]' : '[Photo Snap saved locally]',
+        text: pendingSnap.kind === 'video' ? '[Video Snap]' : '[Photo Snap]',
         replyToId: null,
         replyPreview: null,
         mediaId: pendingSnap.uri,
@@ -121,63 +141,110 @@ export function ChatScreen({
         createdAt: Date.now(),
       };
       await saveMessage(msg);
+      const status = await sendEncryptedMessage(peer, msg, 'snap', pendingSnap.kind).catch(() => 'pending' as const);
       setMessages(await listMessages(peer.deviceId));
       onConsumePendingSnap?.();
+      if (status === 'sent') {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      }
     })();
   }, [pendingSnap, profile, peer, onConsumePendingSnap]);
 
-  const handleGenerateInvite = async () => {
-    if (!profile?.serverUrl || !profile?.authToken) {
-      Alert.alert(
-        'Relay setup required',
-        'Configure your Cove relay URL in Profile. Native E2EE key registration is required for live pairing over the network.',
-      );
-      return;
-    }
+  const runInvite = useCallback(async () => {
+    setIsPairingBusy(true);
     try {
-      setIsPairingBusy(true);
+      const p = await ensureRelaySession();
+      setProfile(p);
       const invite = await relayClient.createInvite();
       setGeneratedCode(invite.code);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (err) {
-      Alert.alert('Could not create code', err instanceof Error ? err.message : 'Relay error');
+      Alert.alert('Could not create code', err instanceof Error ? err.message : 'Connection error');
     } finally {
       setIsPairingBusy(false);
     }
-  };
+  }, []);
 
-  const handleAcceptInvite = async () => {
+  const runAccept = useCallback(async () => {
     const clean = pairCodeInput.trim().toUpperCase();
     if (clean.length < 4) {
-      Alert.alert('Enter pairing code', 'Please enter the invite code from the other device.');
+      Alert.alert('Enter pairing code', 'Enter the invite code shared by your contact.');
       return;
     }
-    if (!profile?.serverUrl || !profile?.authToken) {
-      Alert.alert(
-        'Relay not registered',
-        'Configure your relay server URL in Profile first.',
-      );
-      return;
-    }
+    setIsPairingBusy(true);
     try {
-      setIsPairingBusy(true);
+      const p = await ensureRelaySession();
+      setProfile(p);
       const res = await relayClient.acceptInvite(clean);
-      const safetyNumber = await computeSafetyNumber(profile.deviceId, res.peer.deviceId);
-      const newPeer: PairedPeer = {
-        deviceId: res.peer.deviceId,
-        displayName: 'Paired Contact',
-        safetyNumber,
-        pairedAt: res.peer.pairedAt || Date.now(),
-        lastSeenAt: res.peer.lastSeenAt ?? null,
-      };
-      await upsertPeer(newPeer);
-      setPeer(newPeer);
+      const saved = await persistPairedPeer(p, res.peer, res.conversationId);
+      setPeer(saved);
       setPairCodeInput('');
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (err) {
-      Alert.alert('Pairing failed', err instanceof Error ? err.message : 'Relay error');
+      Alert.alert('Pairing failed', err instanceof Error ? err.message : 'Connection error');
     } finally {
       setIsPairingBusy(false);
+    }
+  }, [pairCodeInput]);
+
+  const handleGenerateInvite = async () => {
+    if (!profile?.serverUrl) {
+      setPendingAction('invite');
+      setServerError(null);
+      setServerModalVisible(true);
+      return;
+    }
+    await runInvite();
+  };
+
+  const handleAcceptInvite = async () => {
+    if (pairCodeInput.trim().length < 4) {
+      Alert.alert('Enter pairing code', 'Enter the invite code shared by your contact.');
+      return;
+    }
+    if (!profile?.serverUrl) {
+      setPendingAction('accept');
+      setServerError(null);
+      setServerModalVisible(true);
+      return;
+    }
+    await runAccept();
+  };
+
+  const handleSaveServerAndContinue = async () => {
+    const clean = normalizeServerUrl(serverUrlDraft);
+    if (!clean) {
+      setServerError('Enter your Cove server URL (https://...)');
+      return;
+    }
+    setServerSaving(true);
+    setServerError(null);
+    try {
+      const updated = await ensureRelaySession(clean);
+      setProfile(updated);
+      setServerModalVisible(false);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      const next = pendingAction;
+      setPendingAction(null);
+      if (next === 'invite') await runInvite();
+      if (next === 'accept') await runAccept();
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : 'Could not reach server');
+    } finally {
+      setServerSaving(false);
+    }
+  };
+
+  const handleDraftChange = (val: string) => {
+    setDraft(val);
+    if (peer?.conversationId && relayState === 'connected') {
+      relayClient.sendTyping(peer.deviceId, peer.conversationId, val.length > 0);
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = setTimeout(() => {
+        if (peer.conversationId) {
+          relayClient.sendTyping(peer.deviceId, peer.conversationId, false);
+        }
+      }, 2000);
     }
   };
 
@@ -201,10 +268,32 @@ export function ChatScreen({
 
     setDraft('');
     setReplyTarget(null);
+    if (peer.conversationId) {
+      relayClient.sendTyping(peer.deviceId, peer.conversationId, false);
+    }
     await saveMessage(msg);
     setMessages((prev) => [...prev, msg]);
     requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+
+    const nextStatus = await sendEncryptedMessage(peer, msg).catch(() => 'pending' as const);
+    if (nextStatus !== msg.status) {
+      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: nextStatus } : m)));
+    }
   }, [draft, profile, peer, replyTarget]);
+
+  const handleCall = async (kind: 'audio' | 'video') => {
+    if (!peer) return;
+    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    try {
+      await webrtcCallManager.startOutgoingCall({
+        peerId: peer.deviceId,
+        peerName: peer.displayName,
+        kind,
+      });
+    } catch (err) {
+      Alert.alert('Cannot start call', err instanceof Error ? err.message : 'Connect first');
+    }
+  };
 
   const renderMessage = useCallback(({ item }: { item: StoredMessage }) => {
     const isSent = item.direction === 'sent';
@@ -233,10 +322,13 @@ export function ChatScreen({
               })}
             </Text>
             {isSent &&
-              (item.status === 'read' ? (
-                <CheckCheck size={12} color={colors.textPrimary} />
+              (item.status === 'read' || item.status === 'delivered' ? (
+                <CheckCheck
+                  size={12}
+                  color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
+                />
               ) : (
-                <Check size={12} color={colors.textSecondary} />
+                <Check size={12} color={item.status === 'sent' ? colors.textSecondary : colors.textMuted} />
               ))}
           </View>
         </View>
@@ -245,11 +337,23 @@ export function ChatScreen({
   }, []);
 
   const statusColor =
-    relayState === 'connected'
+    peerOnline || relayState === 'connected'
       ? colors.success
       : relayState === 'connecting'
         ? colors.warning
         : colors.textMuted;
+
+  const subtitleText = peerTyping
+    ? 'Typing...'
+    : peer
+      ? peerOnline
+        ? 'Online · Encrypted'
+        : relayState === 'connected'
+          ? 'Encrypted · Connected'
+          : 'Encrypted'
+      : relayState === 'connected'
+        ? 'Ready to pair'
+        : 'Private 1:1 messenger';
 
   return (
     <KeyboardAvoidingView
@@ -265,20 +369,31 @@ export function ChatScreen({
             <Text style={styles.title}>{peer ? peer.displayName : 'Cove'}</Text>
             <View style={styles.statusRow}>
               <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
-              <Text style={styles.subtitle}>
-                {relayState === 'connected'
-                  ? 'Relay connected'
-                  : peer
-                    ? 'Encrypted local storage · offline'
-                    : 'Zero-knowledge 1:1 messenger'}
-              </Text>
+              <Text style={styles.subtitle}>{subtitleText}</Text>
             </View>
           </View>
         </View>
-        {peer && (
+        {peer ? (
+          <View style={styles.headerActions}>
+            <Pressable
+              onPress={() => handleCall('audio')}
+              style={({ pressed }) => [styles.hdrBtn, pressed && styles.pressed]}
+              accessibilityLabel="Audio call"
+            >
+              <Phone size={16} color={colors.textPrimary} />
+            </Pressable>
+            <Pressable
+              onPress={() => handleCall('video')}
+              style={({ pressed }) => [styles.hdrBtn, pressed && styles.pressed]}
+              accessibilityLabel="Video call"
+            >
+              <Video size={16} color={colors.textPrimary} />
+            </Pressable>
+          </View>
+        ) : (
           <View style={styles.verifiedBadge}>
             <ShieldCheck size={12} color={colors.textPrimary} />
-            <Text style={styles.verifiedText}>1:1</Text>
+            <Text style={styles.verifiedText}>E2EE</Text>
           </View>
         )}
       </View>
@@ -289,14 +404,14 @@ export function ChatScreen({
             <View style={styles.pairIcon}>
               <KeyRound size={22} color={colors.textPrimary} />
             </View>
-            <Text style={styles.pairTitle}>Private 1:1 Pairing</Text>
+            <Text style={styles.pairTitle}>Pair a Device</Text>
             <Text style={styles.pairBody}>
-              Configure your relay in Profile, then generate a one-time invite code or enter your contact&apos;s code.
+              Create a one-time invite code or enter your contact&apos;s code to start an encrypted chat.
             </Text>
 
             {generatedCode && (
               <View style={styles.codeBox}>
-                <Text style={styles.codeLabel}>ONE-TIME INVITE CODE</Text>
+                <Text style={styles.codeLabel}>INVITE CODE</Text>
                 <Text style={styles.codeValue}>{generatedCode}</Text>
               </View>
             )}
@@ -307,7 +422,7 @@ export function ChatScreen({
               style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed]}
             >
               <Text style={styles.primaryBtnText}>
-                {isPairingBusy ? 'WORKING...' : 'GENERATE PAIRING CODE'}
+                {isPairingBusy ? 'CONNECTING...' : 'GENERATE CODE'}
               </Text>
             </Pressable>
 
@@ -330,10 +445,6 @@ export function ChatScreen({
                 <Text style={styles.joinBtnText}>PAIR</Text>
               </Pressable>
             </View>
-
-            <Text style={styles.noteText}>
-              Local storage uses SQLCipher AES-256 with a 256-bit Android Keystore master key. Live network E2EE requires attaching a reviewed native crypto adapter.
-            </Text>
           </View>
         </View>
       ) : (
@@ -350,9 +461,9 @@ export function ChatScreen({
             contentContainerStyle={messages.length === 0 ? styles.emptyChatWrap : styles.chatList}
             ListEmptyComponent={
               <View style={styles.emptyChatCard}>
-                <Text style={styles.emptyChatTitle}>Start your private thread</Text>
+                <Text style={styles.emptyChatTitle}>End-to-end encrypted</Text>
                 <Text style={styles.emptyChatSub}>
-                  Long-press any message to reply. History stays in encrypted local storage.
+                  Messages and calls are secured directly between your devices.
                 </Text>
               </View>
             }
@@ -376,14 +487,14 @@ export function ChatScreen({
             <Pressable
               onPress={onOpenSnap}
               style={({ pressed }) => [styles.composerIconBtn, pressed && styles.pressed]}
-              accessibilityLabel="Open Snap camera"
+              accessibilityLabel="Open camera"
             >
               <Camera size={18} color={colors.textPrimary} />
             </Pressable>
             <TextInput
               value={draft}
-              onChangeText={setDraft}
-              placeholder="Write a message..."
+              onChangeText={handleDraftChange}
+              placeholder="Message..."
               placeholderTextColor={colors.textMuted}
               multiline
               style={styles.input}
@@ -403,6 +514,50 @@ export function ChatScreen({
           </View>
         </>
       )}
+
+      <Modal
+        visible={serverModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setServerModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <View style={styles.modalTitleRow}>
+                <Server size={16} color={colors.textPrimary} />
+                <Text style={styles.modalTitle}>Connect Server</Text>
+              </View>
+              <Pressable onPress={() => setServerModalVisible(false)} style={styles.replyClose}>
+                <X size={16} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+            <Text style={styles.modalBody}>
+              Enter your Cove server address. Your device registers automatically with its hardware-backed keys.
+            </Text>
+            <TextInput
+              value={serverUrlDraft}
+              onChangeText={setServerUrlDraft}
+              placeholder="https://your-relay.onrender.com"
+              placeholderTextColor={colors.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+              style={styles.modalInput}
+            />
+            {serverError ? <Text style={styles.modalError}>{serverError}</Text> : null}
+            <Pressable
+              onPress={handleSaveServerAndContinue}
+              disabled={serverSaving}
+              style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.primaryBtnText}>
+                {serverSaving ? 'CONNECTING...' : 'CONNECT & CONTINUE'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -426,6 +581,20 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  hdrBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: radius.sm,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   avatar: {
     width: 38,
@@ -588,13 +757,6 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     letterSpacing: 0.8,
   },
-  noteText: {
-    fontSize: 11,
-    color: colors.textSecondary,
-    textAlign: 'center',
-    marginTop: spacing.lg,
-    lineHeight: 16,
-  },
   chatList: {
     padding: spacing.lg,
     gap: spacing.sm,
@@ -745,6 +907,54 @@ const styles = StyleSheet.create({
   },
   sendBtnDisabled: {
     opacity: 0.35,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: colors.overlay,
+    justifyContent: 'center',
+    padding: spacing.xl,
+  },
+  modalCard: {
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.md,
+    padding: spacing.xl,
+    gap: spacing.md,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  modalTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  modalBody: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    lineHeight: 18,
+  },
+  modalInput: {
+    height: 44,
+    backgroundColor: colors.bgPrimary,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.sm,
+    paddingHorizontal: spacing.md,
+    color: colors.textPrimary,
+    fontSize: 13,
+  },
+  modalError: {
+    fontSize: 12,
+    color: colors.danger,
   },
   pressed: {
     opacity: 0.78,

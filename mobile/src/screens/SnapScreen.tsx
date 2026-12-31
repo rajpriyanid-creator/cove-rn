@@ -122,7 +122,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     setCaptured(null);
     onSavedToVault?.();
-    Alert.alert('Saved to Vault', 'Your capture is stored locally inside the encrypted Vault index.');
+    Alert.alert('Saved', 'Added to your Vault.');
   };
 
   const handleSend = async () => {

@@ -1,13 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import * as Haptics from 'expo-haptics';
 import * as ScreenCapture from 'expo-screen-capture';
 import {
   DarkTheme,
   NavigationContainer,
   Theme,
 } from '@react-navigation/native';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import {
+  createMaterialTopTabNavigator,
+  MaterialTopTabBarProps,
+} from '@react-navigation/material-top-tabs';
 import {
   SafeAreaProvider,
   useSafeAreaInsets,
@@ -19,7 +23,11 @@ import {
   Phone,
   User,
 } from 'lucide-react-native';
-import { loadSettings } from './src/core/storage';
+import { CallOverlay } from './src/components/CallOverlay';
+import { relayClient } from './src/core/relay';
+import { ensureRelaySession, processIncomingEnvelope, syncPendingEnvelopes } from './src/core/session';
+import { getPrimaryPeer, loadSettings } from './src/core/storage';
+import { ActiveCallSnapshot, webrtcCallManager } from './src/core/webrtc';
 import { CallsScreen } from './src/screens/CallsScreen';
 import { ChatScreen } from './src/screens/ChatScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
@@ -35,7 +43,7 @@ type TabParamList = {
   Profile: undefined;
 };
 
-const Tab = createBottomTabNavigator<TabParamList>();
+const Tab = createMaterialTopTabNavigator<TabParamList>();
 
 const CovePureBlackTheme: Theme = {
   ...DarkTheme,
@@ -51,32 +59,86 @@ const CovePureBlackTheme: Theme = {
   },
 };
 
-function TabIcon({
-  Icon,
-  focused,
-}: {
-  Icon: typeof MessageCircle;
-  focused: boolean;
-}) {
+const TAB_ICONS: Record<keyof TabParamList, typeof MessageCircle> = {
+  Calls: Phone,
+  Snap: Camera,
+  Chat: MessageCircle,
+  Vault: Images,
+  Profile: User,
+};
+
+function CoveBottomTabBar({ state, navigation }: MaterialTopTabBarProps) {
+  const insets = useSafeAreaInsets();
+  const bottomPad = Math.max(insets.bottom, 8);
+
   return (
-    <View style={[styles.iconBox, focused && styles.iconBoxActive]}>
-      <Icon
-        size={20}
-        color={focused ? colors.textPrimary : colors.textSecondary}
-        strokeWidth={focused ? 2.2 : 1.7}
-      />
+    <View style={[styles.tabBar, { paddingBottom: bottomPad }]}>
+      {state.routes.map((route, index) => {
+        const focused = state.index === index;
+        const Icon = TAB_ICONS[route.name as keyof TabParamList] ?? MessageCircle;
+
+        const onPress = () => {
+          const event = navigation.emit({
+            type: 'tabPress',
+            target: route.key,
+            canPreventDefault: true,
+          });
+          if (!focused && !event.defaultPrevented) {
+            Haptics.selectionAsync().catch(() => {});
+            navigation.navigate(route.name);
+          }
+        };
+
+        return (
+          <Pressable
+            key={route.key}
+            onPress={onPress}
+            style={styles.tabItem}
+            accessibilityRole="button"
+            accessibilityState={focused ? { selected: true } : {}}
+            accessibilityLabel={route.name}
+          >
+            <View style={[styles.iconBox, focused && styles.iconBoxActive]}>
+              <Icon
+                size={20}
+                color={focused ? colors.textPrimary : colors.textSecondary}
+                strokeWidth={focused ? 2.2 : 1.7}
+              />
+            </View>
+            <Text style={[styles.tabLabel, focused ? styles.tabLabelActive : styles.tabLabelInactive]}>
+              {route.name}
+            </Text>
+            <View style={[styles.activeRule, !focused && styles.inactiveRule]} />
+          </Pressable>
+        );
+      })}
     </View>
   );
 }
 
 function CoveNavigator() {
-  const insets = useSafeAreaInsets();
   const [vaultRefresh, setVaultRefresh] = useState(0);
+  const [chatRefresh, setChatRefresh] = useState(0);
+  const [callsRefresh, setCallsRefresh] = useState(0);
   const [profileVersion, setProfileVersion] = useState(0);
   const [pendingSnap, setPendingSnap] = useState<{
     uri: string;
     kind: 'photo' | 'video';
   } | null>(null);
+  const [activeCall, setActiveCall] = useState<ActiveCallSnapshot>({
+    phase: 'idle',
+    callId: null,
+    peerId: null,
+    peerName: 'Contact',
+    kind: 'audio',
+    direction: 'outgoing',
+    muted: false,
+    cameraOff: false,
+    durationSec: 0,
+    localStream: null,
+    remoteStream: null,
+    error: null,
+  });
 
   useEffect(() => {
     (async () => {
@@ -88,106 +150,100 @@ function CoveNavigator() {
           await ScreenCapture.allowScreenCaptureAsync();
         }
       } catch {
-        // Ignore on unsupported simulators
+        // Ignore on unsupported environments
       }
+      await ensureRelaySession().catch(() => {});
     })();
   }, []);
 
-  const bottomPad = Math.max(insets.bottom, 8);
+  useEffect(() => {
+    const unsubCall = webrtcCallManager.subscribe((snapshot) => {
+      setActiveCall(snapshot);
+      if (snapshot.phase === 'idle') {
+        setCallsRefresh((n) => n + 1);
+      }
+    });
+
+    const unsubRelay = relayClient.subscribe({
+      onStateChange: (state) => {
+        if (state === 'connected') {
+          syncPendingEnvelopes().then((count) => {
+            if (count > 0) setChatRefresh((n) => n + 1);
+          });
+        }
+      },
+      onEnvelope: async (envelope) => {
+        const saved = await processIncomingEnvelope(envelope).catch(() => null);
+        if (saved || envelope.kind === 'receipt') {
+          setChatRefresh((n) => n + 1);
+        }
+      },
+      onCallSignal: async (fromDeviceId, signal) => {
+        const peer = await getPrimaryPeer();
+        const name = peer && peer.deviceId === fromDeviceId ? peer.displayName : 'Contact';
+        await webrtcCallManager.handleIncomingSignal(fromDeviceId, name, signal).catch(() => {});
+      },
+    });
+
+    return () => {
+      unsubCall();
+      unsubRelay();
+      relayClient.disconnect();
+    };
+  }, []);
 
   return (
-    <Tab.Navigator
-      initialRouteName="Chat"
-      screenOptions={{
-        headerShown: false,
-        animation: 'none',
-        tabBarStyle: {
-          backgroundColor: colors.bgSecondary,
-          borderTopColor: colors.border,
-          borderTopWidth: 1,
-          height: 60 + bottomPad,
-          paddingTop: 5,
-          paddingBottom: bottomPad,
-        },
-        tabBarActiveTintColor: colors.textPrimary,
-        tabBarInactiveTintColor: colors.textSecondary,
-        tabBarLabel: ({ focused, children }) => (
-          <View style={styles.labelWrap}>
-            <Text
-              style={[
-                styles.tabLabel,
-                focused ? styles.tabLabelActive : styles.tabLabelInactive,
-              ]}
-            >
-              {children}
-            </Text>
-            {focused && <View style={styles.activeRule} />}
-          </View>
-        ),
-      }}
-    >
-      <Tab.Screen
-        name="Calls"
-        component={CallsScreen}
-        options={{
-          tabBarIcon: ({ focused }) => <TabIcon Icon={Phone} focused={focused} />,
-        }}
-      />
-      <Tab.Screen
-        name="Snap"
-        options={{
-          tabBarIcon: ({ focused }) => <TabIcon Icon={Camera} focused={focused} />,
+    <View style={styles.root}>
+      <Tab.Navigator
+        initialRouteName="Chat"
+        tabBarPosition="bottom"
+        tabBar={(props) => <CoveBottomTabBar {...props} />}
+        screenOptions={{
+          swipeEnabled: true,
+          lazy: true,
+          animationEnabled: true,
         }}
       >
-        {({ navigation }) => (
-          <SnapScreen
-            onSavedToVault={() => setVaultRefresh((n) => n + 1)}
-            onSendToChat={(uri, kind) => {
-              setPendingSnap({ uri, kind });
-              setVaultRefresh((n) => n + 1);
-              navigation.navigate('Chat');
-            }}
-          />
-        )}
-      </Tab.Screen>
-      <Tab.Screen
-        name="Chat"
-        options={{
-          tabBarIcon: ({ focused }) => (
-            <TabIcon Icon={MessageCircle} focused={focused} />
-          ),
-        }}
-      >
-        {({ navigation }) => (
-          <ChatScreen
-            onOpenSnap={() => navigation.navigate('Snap')}
-            pendingSnap={pendingSnap}
-            onConsumePendingSnap={() => setPendingSnap(null)}
-            profileVersion={profileVersion}
-          />
-        )}
-      </Tab.Screen>
-      <Tab.Screen
-        name="Vault"
-        options={{
-          tabBarIcon: ({ focused }) => <TabIcon Icon={Images} focused={focused} />,
-        }}
-      >
-        {() => <VaultScreen refreshToken={vaultRefresh} />}
-      </Tab.Screen>
-      <Tab.Screen
-        name="Profile"
-        options={{
-          tabBarIcon: ({ focused }) => <TabIcon Icon={User} focused={focused} />,
-        }}
-      >
-        {() => (
-          <ProfileScreen
-            onProfileChanged={() => setProfileVersion((n) => n + 1)}
-          />
-        )}
-      </Tab.Screen>
-    </Tab.Navigator>
+        <Tab.Screen name="Calls">
+          {() => <CallsScreen refreshToken={callsRefresh} />}
+        </Tab.Screen>
+        <Tab.Screen name="Snap">
+          {({ navigation }) => (
+            <SnapScreen
+              onSavedToVault={() => setVaultRefresh((n) => n + 1)}
+              onSendToChat={(uri, kind) => {
+                setPendingSnap({ uri, kind });
+                setVaultRefresh((n) => n + 1);
+                navigation.navigate('Chat');
+              }}
+            />
+          )}
+        </Tab.Screen>
+        <Tab.Screen name="Chat">
+          {({ navigation }) => (
+            <ChatScreen
+              onOpenSnap={() => navigation.navigate('Snap')}
+              pendingSnap={pendingSnap}
+              onConsumePendingSnap={() => setPendingSnap(null)}
+              profileVersion={profileVersion}
+              refreshToken={chatRefresh}
+            />
+          )}
+        </Tab.Screen>
+        <Tab.Screen name="Vault">
+          {() => <VaultScreen refreshToken={vaultRefresh} />}
+        </Tab.Screen>
+        <Tab.Screen name="Profile">
+          {() => (
+            <ProfileScreen
+              onProfileChanged={() => setProfileVersion((n) => n + 1)}
+            />
+          )}
+        </Tab.Screen>
+      </Tab.Navigator>
+
+      <CallOverlay call={activeCall} />
+    </View>
   );
 }
 
@@ -203,6 +259,23 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: colors.bgPrimary,
+  },
+  tabBar: {
+    flexDirection: 'row',
+    backgroundColor: colors.bgSecondary,
+    borderTopColor: colors.border,
+    borderTopWidth: 1,
+    paddingTop: 6,
+  },
+  tabItem: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
   iconBox: {
     width: 42,
     height: 28,
@@ -215,11 +288,6 @@ const styles = StyleSheet.create({
   iconBoxActive: {
     backgroundColor: colors.cardElevated,
     borderColor: colors.borderStrong,
-  },
-  labelWrap: {
-    alignItems: 'center',
-    gap: 3,
-    marginTop: 1,
   },
   tabLabel: {
     fontSize: 10,
@@ -238,5 +306,8 @@ const styles = StyleSheet.create({
     width: 14,
     height: 1.5,
     backgroundColor: colors.accent,
+  },
+  inactiveRule: {
+    backgroundColor: 'transparent',
   },
 });
