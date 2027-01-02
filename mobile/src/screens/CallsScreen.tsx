@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert,
   FlatList,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import {
@@ -16,6 +16,7 @@ import {
   PhoneOutgoing,
   Video,
 } from 'lucide-react-native';
+import { coveAlert } from '../components/CoveDialog';
 import {
   getPrimaryPeer,
   listCalls,
@@ -47,6 +48,7 @@ function formatTime(ts: number): string {
 
 export function CallsScreen({ refreshToken = 0 }: { refreshToken?: number }) {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
   const [calls, setCalls] = useState<StoredCall[]>([]);
   const [peer, setPeer] = useState<PairedPeer | null>(null);
 
@@ -58,13 +60,13 @@ export function CallsScreen({ refreshToken = 0 }: { refreshToken?: number }) {
 
   useEffect(() => {
     loadData();
-  }, [loadData, refreshToken]);
+  }, [loadData, refreshToken, isFocused]);
 
   const startCall = useCallback(
     async (kind: 'audio' | 'video') => {
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       if (!peer) {
-        Alert.alert('Pair a contact', 'Pair with your contact in Chat to place a call.');
+        coveAlert('Pair a contact', 'Pair with your contact in Chat to place a call.');
         return;
       }
       try {
@@ -74,7 +76,7 @@ export function CallsScreen({ refreshToken = 0 }: { refreshToken?: number }) {
           kind,
         });
       } catch (err) {
-        Alert.alert('Unable to start call', err instanceof Error ? err.message : 'Connection error');
+        coveAlert('Unable to start call', err instanceof Error ? err.message : 'Connection error');
       }
     },
     [peer],

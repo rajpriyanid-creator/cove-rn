@@ -9,7 +9,6 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert,
   AppState,
   FlatList,
   Image,
@@ -51,6 +50,7 @@ import {
   Video,
   X,
 } from 'lucide-react-native';
+import { coveAlert } from '../components/CoveDialog';
 import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
 import { SwipeableMessageBubble } from '../components/SwipeableMessageBubble';
 import { compressPhotoForSend, persistMediaToVault } from '../core/media';
@@ -106,7 +106,13 @@ const WALLPAPER_COLORS: Record<string, string> = {
 
 interface ChatScreenProps {
   onOpenSnap?: () => void;
-  pendingSnap?: { id: string; uri: string; kind: 'photo' | 'video'; isMoment?: boolean } | null;
+  pendingSnap?: {
+    id: string;
+    uri: string;
+    kind: 'photo' | 'video';
+    isMoment?: boolean;
+    caption?: string;
+  } | null;
   onConsumePendingSnap?: () => void;
   jumpToMessageId?: string | null;
   onConsumeJumpMessage?: () => void;
@@ -135,6 +141,9 @@ export function ChatScreen({
   const showStarredRef = useRef(false);
   const nearBottomRef = useRef(true);
   const initialPositionedRef = useRef(false);
+  const needsInitialScrollRef = useRef<'unread' | 'bottom' | null>(null);
+  const scrollOffsetRef = useRef(0);
+  const uploadCancelsRef = useRef<Map<string, () => void>>(new Map());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef<AppSettings>({
     screenshotProtection: true,
@@ -191,6 +200,17 @@ export function ChatScreen({
   const [editingTarget, setEditingTarget] = useState<StoredMessage | null>(null);
   const [actionTarget, setActionTarget] = useState<StoredMessage | null>(null);
   const [viewerMedia, setViewerMedia] = useState<ViewerMediaPayload | null>(null);
+  const [uploadProgressMap, setUploadProgressMap] = useState<Record<string, number>>({});
+  const [galleryPreview, setGalleryPreview] = useState<{
+    uri: string;
+    kind: 'photo' | 'video';
+    mimeType: string;
+    fileName?: string | null;
+  } | null>(null);
+  const [galleryCaption, setGalleryCaption] = useState('');
+  const [galleryIsMoment, setGalleryIsMoment] = useState(false);
+  const [galleryHd, setGalleryHd] = useState(false);
+  const [galleryBusy, setGalleryBusy] = useState(false);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceSec, setVoiceSec] = useState(0);
   const [relayState, setRelayState] = useState<RelayConnectionState>(relayClient.connectionState);
@@ -212,7 +232,7 @@ export function ChatScreen({
 
   const isImageWallpaper =
     Boolean(settings.chatWallpaper) && !(settings.chatWallpaper in WALLPAPER_COLORS);
-  const { uri: wallpaperUri } = useDecryptedMediaUri(
+  const { uri: wallpaperUri, retry: retryWallpaper } = useDecryptedMediaUri(
     isImageWallpaper ? settings.chatWallpaper : null,
     'photo',
   );
@@ -340,11 +360,16 @@ export function ChatScreen({
           setUnreadDividerId(firstUnread);
           const idx = page.items.findIndex((m) => m.id === firstUnread);
           if (idx >= 0) {
+            needsInitialScrollRef.current = 'unread';
             requestAnimationFrame(() =>
               listRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.2 }),
             );
+          } else {
+            needsInitialScrollRef.current = 'bottom';
+            requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
           }
         } else if (page.items.length > 0) {
+          needsInitialScrollRef.current = 'bottom';
           requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
         }
       } else if (grew && !showStarredRef.current) {
@@ -370,7 +395,19 @@ export function ChatScreen({
 
   useEffect(() => {
     hydrate();
-  }, [hydrate, profileVersion, refreshToken]);
+  }, [hydrate, profileVersion, refreshToken, isFocused]);
+
+  // Bug 2: Preserve exact scroll offset when returning from Camera or another tab
+  useEffect(() => {
+    if (!isFocused || !hydrated || !initialPositionedRef.current) return;
+    if (!nearBottomRef.current && scrollOffsetRef.current > 0) {
+      const y = scrollOffsetRef.current;
+      const t = setTimeout(() => {
+        listRef.current?.scrollToOffset({ offset: y, animated: false });
+      }, 60);
+      return () => clearTimeout(t);
+    }
+  }, [isFocused, hydrated]);
 
   useEffect(() => {
     const pr = peerRef.current;
@@ -473,7 +510,54 @@ export function ChatScreen({
     return unsub;
   }, []);
 
-  // Deterministic single-send guard for pendingSnap
+  const handleSendWithProgress = useCallback(
+    async (pr: PairedPeer, msg: StoredMessage, type: 'text' | 'snap', kind?: 'photo' | 'video' | 'audio') => {
+      if (msg.mediaId) {
+        setUploadProgressMap((prev) => ({ ...prev, [msg.id]: 0.05 }));
+      }
+      try {
+        const status = await sendEncryptedMessage(pr, msg, type, kind, {
+          onProgress: (frac) => {
+            setUploadProgressMap((prev) => ({ ...prev, [msg.id]: frac }));
+          },
+          onCancelHandle: (cancelFn) => {
+            uploadCancelsRef.current.set(msg.id, cancelFn);
+          },
+        });
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
+        return status;
+      } catch (err) {
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
+        throw err;
+      } finally {
+        uploadCancelsRef.current.delete(msg.id);
+        setUploadProgressMap((prev) => {
+          if (!(msg.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[msg.id];
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
+  const handleCancelUpload = useCallback((item: StoredMessage) => {
+    const cancelFn = uploadCancelsRef.current.get(item.id);
+    if (cancelFn) {
+      cancelFn();
+      uploadCancelsRef.current.delete(item.id);
+    }
+    setUploadProgressMap((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    updateMessageStatus(item.id, 'failed').catch(() => {});
+    setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status: 'failed' } : m)));
+  }, []);
+
+  // Deterministic single-send guard for pendingSnap (with storage fallback if refs are cold)
   useEffect(() => {
     if (!pendingSnap || !hydrated) return;
     if (consumedSnapIdRef.current === pendingSnap.id) return;
@@ -481,23 +565,26 @@ export function ChatScreen({
     const snap = pendingSnap;
     onConsumePendingSnap?.();
 
-    const p = profileRef.current;
-    const pr = peerRef.current;
-    if (!p || !pr) {
-      Alert.alert('Pair a device first', 'Pair with your contact to send Snaps. Your capture is saved in Vault.');
-      return;
-    }
-
     (async () => {
+      const p = profileRef.current ?? (await loadProfile());
+      const pr = peerRef.current ?? (await getPrimaryPeer());
+      if (!p || !pr) {
+        coveAlert('Pair a device first', 'Pair with your contact to send Snaps. Your capture is saved in Vault.');
+        return;
+      }
+      profileRef.current = p;
+      peerRef.current = pr;
       const now = Date.now();
       const isMoment = Boolean(snap.isMoment);
       const expiresAt = isMoment ? now + 24 * 60 * 60 * 1000 : null;
+      const labelText =
+        snap.caption?.trim() || `${isMoment ? '24h ' : ''}${snap.kind === 'video' ? 'Video Snap' : 'Photo Snap'}`;
       const msg: StoredMessage = {
         id: await generateId('msg'),
         peerId: pr.deviceId,
         senderId: p.deviceId,
         direction: 'sent',
-        text: `${isMoment ? '24h ' : ''}${snap.kind === 'video' ? 'Video Snap' : 'Photo Snap'}`,
+        text: labelText,
         replyToId: null,
         replyPreview: null,
         mediaId: snap.uri,
@@ -512,22 +599,36 @@ export function ChatScreen({
       await saveMessage(msg);
       msgCountRef.current += 1;
       setMessages((prev) => [...prev, msg]);
+      nearBottomRef.current = true;
       requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
 
       try {
-        const status = await sendEncryptedMessage(pr, msg, 'snap', snap.kind);
-        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
+        await handleSendWithProgress(pr, msg, 'snap', snap.kind);
       } catch (err) {
-        setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
-        Alert.alert('Snap upload failed', err instanceof Error ? err.message : 'Will retry when connected');
+        coveAlert('Snap upload failed', err instanceof Error ? err.message : 'Will retry when connected');
       }
     })();
-  }, [pendingSnap, hydrated, onConsumePendingSnap]);
+  }, [pendingSnap, hydrated, onConsumePendingSnap, handleSendWithProgress]);
 
   const filteredMessages = useMemo(() => {
     if (showStarredOnly) return starredMessages;
     return messages;
   }, [messages, starredMessages, showStarredOnly]);
+
+  const chatMediaItems = useMemo<ViewerMediaPayload[]>(
+    () =>
+      messages
+        .filter((m) => Boolean(m.mediaId) && (m.mediaKind === 'photo' || m.mediaKind === 'video'))
+        .map((m) => ({
+          id: m.id,
+          uri: m.mediaId!,
+          kind: m.mediaKind === 'video' ? 'video' : 'photo',
+          title: m.text || (m.mediaKind === 'video' ? 'Video Snap' : 'Photo Snap'),
+          isMoment: m.isMoment,
+          messageId: m.id,
+        })),
+    [messages],
+  );
 
   const handlePickGallerySend = async () => {
     const p = profileRef.current;
@@ -536,27 +637,52 @@ export function ChatScreen({
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('Permission needed', 'Allow gallery access to send photos or videos.');
+        coveAlert('Permission needed', 'Allow gallery access to send photos or videos.');
         return;
       }
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images', 'videos'],
-        quality: 0.78,
+        quality: 0.92,
       });
       if (res.canceled || !res.assets[0]) return;
       const asset = res.assets[0];
       const kind = asset.type === 'video' ? 'video' : 'photo';
       const mimeType = asset.mimeType || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
-      const src = kind === 'photo' ? await compressPhotoForSend(asset.uri) : asset.uri;
+      setGalleryCaption('');
+      setGalleryIsMoment(false);
+      setGalleryHd(false);
+      setGalleryPreview({
+        uri: asset.uri,
+        kind,
+        mimeType,
+        fileName: asset.fileName,
+      });
+    } catch (err) {
+      coveAlert('Gallery error', err instanceof Error ? err.message : 'Could not open media.');
+    }
+  };
+
+  const handleConfirmGallerySend = async () => {
+    if (!galleryPreview || galleryBusy) return;
+    const p = profileRef.current ?? (await loadProfile());
+    const pr = peerRef.current ?? (await getPrimaryPeer());
+    if (!p || !pr) return;
+    setGalleryBusy(true);
+    try {
+      const { uri, kind, mimeType, fileName } = galleryPreview;
+      const captionText = galleryCaption.trim();
+      const asMoment = galleryIsMoment;
+      const src = kind === 'photo' ? await compressPhotoForSend(uri, galleryHd) : uri;
       const mediaId = await generateId('media');
       const stored = await persistMediaToVault(src, mediaId, kind, mimeType);
       const now = Date.now();
+      const expiresAt = asMoment ? now + 24 * 60 * 60 * 1000 : null;
       const msgId = await generateId('msg');
       await saveMediaItem({
         id: mediaId,
         kind,
         uri: stored.uri,
-        title: asset.fileName || (kind === 'video' ? 'Video' : 'Photo'),
+        title: captionText || fileName || (kind === 'video' ? 'Video' : 'Photo'),
         mimeType,
         sizeBytes: stored.sizeBytes,
         saved: false,
@@ -564,6 +690,8 @@ export function ChatScreen({
         source: 'chat',
         direction: 'sent',
         encrypted: true,
+        isMoment: asMoment,
+        expiresAt,
         messageId: msgId,
         createdAt: now,
       });
@@ -573,7 +701,7 @@ export function ChatScreen({
         peerId: pr.deviceId,
         senderId: p.deviceId,
         direction: 'sent',
-        text: kind === 'video' ? 'Video' : 'Photo',
+        text: captionText || (asMoment ? `24h ${kind === 'video' ? 'Video' : 'Photo'}` : kind === 'video' ? 'Video' : 'Photo'),
         replyToId: replyTarget?.id ?? null,
         replyPreview: replyTarget?.text.slice(0, 60) ?? null,
         mediaId: stored.uri,
@@ -581,17 +709,23 @@ export function ChatScreen({
         status: 'pending',
         editedAt: null,
         starred: false,
+        isMoment: asMoment,
+        expiresAt,
         createdAt: now,
       };
       setReplyTarget(null);
+      setGalleryPreview(null);
+      setGalleryCaption('');
       await saveMessage(msg);
       msgCountRef.current += 1;
       setMessages((prev) => [...prev, msg]);
+      nearBottomRef.current = true;
       requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
-      const status = await sendEncryptedMessage(pr, msg, 'snap', kind).catch(() => 'failed' as const);
-      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
+      await handleSendWithProgress(pr, msg, 'snap', kind).catch(() => {});
     } catch (err) {
-      Alert.alert('Send failed', err instanceof Error ? err.message : 'Could not send media.');
+      coveAlert('Send failed', err instanceof Error ? err.message : 'Could not send media.');
+    } finally {
+      setGalleryBusy(false);
     }
   };
 
@@ -605,7 +739,7 @@ export function ChatScreen({
       setGeneratedCode(invite.code);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } catch (err) {
-      Alert.alert('Could not create code', err instanceof Error ? err.message : 'Connection error');
+      coveAlert('Could not create code', err instanceof Error ? err.message : 'Connection error');
     } finally {
       setIsPairingBusy(false);
     }
@@ -614,7 +748,7 @@ export function ChatScreen({
   const runAccept = useCallback(async () => {
     const clean = pairCodeInput.trim().toUpperCase();
     if (clean.length < 4) {
-      Alert.alert('Enter pairing code', 'Enter the invite code shared by your contact.');
+      coveAlert('Enter pairing code', 'Enter the invite code shared by your contact.');
       return;
     }
     setIsPairingBusy(true);
@@ -630,7 +764,7 @@ export function ChatScreen({
       setPairCodeInput('');
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } catch (err) {
-      Alert.alert('Pairing failed', err instanceof Error ? err.message : 'Connection error');
+      coveAlert('Pairing failed', err instanceof Error ? err.message : 'Connection error');
     } finally {
       setIsPairingBusy(false);
     }
@@ -650,7 +784,7 @@ export function ChatScreen({
   const handleAcceptInvite = async () => {
     if (!hydrated) return;
     if (pairCodeInput.trim().length < 4) {
-      Alert.alert('Enter pairing code', 'Enter the invite code shared by your contact.');
+      coveAlert('Enter pairing code', 'Enter the invite code shared by your contact.');
       return;
     }
     if (!profile?.serverUrl) {
@@ -779,12 +913,12 @@ export function ChatScreen({
               ? 'audio'
               : 'photo'
           : undefined);
-      const status = await sendEncryptedMessage(pr, item, item.mediaId ? 'snap' : 'text', inferredKind);
-      setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status } : m)));
+      const status = await handleSendWithProgress(pr, item, item.mediaId ? 'snap' : 'text', inferredKind);
+      void status;
     } catch (err) {
       await updateMessageStatus(item.id, 'failed').catch(() => {});
       setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status: 'failed' } : m)));
-      Alert.alert('Retry failed', err instanceof Error ? err.message : 'Check server connection');
+      coveAlert('Retry failed', err instanceof Error ? err.message : 'Check server connection');
     }
   }, []);
 
@@ -805,7 +939,7 @@ export function ChatScreen({
   const handleAcceptKeyChange = useCallback(async () => {
     const pr = peerRef.current;
     if (!pr) return;
-    Alert.alert(
+    coveAlert(
       'Verify new encryption key',
       'Only accept if your contact reinstalled Cove or switched devices.',
       [
@@ -821,7 +955,7 @@ export function ChatScreen({
                 onPeerChanged?.(updated);
               }
             } catch (err) {
-              Alert.alert('Verification failed', err instanceof Error ? err.message : 'Try again');
+              coveAlert('Verification failed', err instanceof Error ? err.message : 'Try again');
             }
           },
         },
@@ -841,10 +975,12 @@ export function ChatScreen({
   const handleOpenMedia = useCallback((item: StoredMessage) => {
     if (!item.mediaId) return;
     setViewerMedia({
+      id: item.id,
       uri: item.mediaId,
       kind: item.mediaKind === 'video' ? 'video' : 'photo',
       title: item.text || (item.mediaKind === 'video' ? 'Video Snap' : 'Photo Snap'),
       isMoment: item.isMoment,
+      messageId: item.id,
     });
   }, []);
 
@@ -872,7 +1008,7 @@ export function ChatScreen({
     const next = !item.pinned;
     const res = await setMessagePinned(item.id, pr.deviceId, next);
     if (!res.ok) {
-      Alert.alert('Cannot pin', res.error || 'Try again');
+      coveAlert('Cannot pin', res.error || 'Try again');
       return;
     }
     const pinned = await listPinnedMessages(pr.deviceId);
@@ -946,7 +1082,7 @@ export function ChatScreen({
         onPress: () => performDelete(item, true),
       });
     }
-    Alert.alert('Delete message', 'Choose how to remove this message.', buttons);
+    coveAlert('Delete message', 'Choose how to remove this message.', buttons);
   };
 
   const handleCall = async (kind: 'audio' | 'video') => {
@@ -960,7 +1096,7 @@ export function ChatScreen({
         kind,
       });
     } catch (err) {
-      Alert.alert('Cannot start call', err instanceof Error ? err.message : 'Connect first');
+      coveAlert('Cannot start call', err instanceof Error ? err.message : 'Connect first');
     }
   };
 
@@ -982,7 +1118,7 @@ export function ChatScreen({
     try {
       const perm = await Audio.requestPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('Microphone needed', 'Allow microphone access to record voice messages.');
+        coveAlert('Microphone needed', 'Allow microphone access to record voice messages.');
         return;
       }
       await Audio.setAudioModeAsync({
@@ -1001,7 +1137,7 @@ export function ChatScreen({
     } catch (err) {
       stopRecTimer();
       setIsRecordingVoice(false);
-      Alert.alert('Recording error', err instanceof Error ? err.message : 'Could not start recording');
+      coveAlert('Recording error', err instanceof Error ? err.message : 'Could not start recording');
     }
   };
 
@@ -1086,7 +1222,7 @@ export function ChatScreen({
         setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status: 'failed' } : m)));
       }
     } catch (err) {
-      Alert.alert('Voice error', err instanceof Error ? err.message : 'Could not send voice note');
+      coveAlert('Voice error', err instanceof Error ? err.message : 'Could not send voice note');
     }
   };
 
@@ -1096,6 +1232,8 @@ export function ChatScreen({
         item={item}
         highlighted={highlightedId === item.id}
         showUnreadDivider={!showStarredOnly && unreadDividerId === item.id}
+        uploadProgress={uploadProgressMap[item.id] ?? null}
+        onCancelUpload={handleCancelUpload}
         onReply={handleReply}
         onOpenActions={handleOpenActions}
         onOpenMedia={handleOpenMedia}
@@ -1107,6 +1245,8 @@ export function ChatScreen({
       highlightedId,
       showStarredOnly,
       unreadDividerId,
+      uploadProgressMap,
+      handleCancelUpload,
       handleReply,
       handleOpenActions,
       handleOpenMedia,
@@ -1158,7 +1298,13 @@ export function ChatScreen({
     >
       {wallpaperUri && (
         <>
-          <Image source={{ uri: wallpaperUri }} style={StyleSheet.absoluteFill} resizeMode="cover" />
+          <Image
+            source={{ uri: wallpaperUri }}
+            style={StyleSheet.absoluteFill}
+            resizeMode="cover"
+            fadeDuration={0}
+            onError={() => retryWallpaper()}
+          />
           <View style={styles.wallpaperScrim} pointerEvents="none" />
         </>
       )}
@@ -1269,7 +1415,14 @@ export function ChatScreen({
         </Pressable>
       )}
 
-      {!peer ? (
+      {!hydrated ? (
+        <View style={styles.skeletonWrap}>
+          <View style={[styles.skeletonBubble, { width: '58%', alignSelf: 'flex-start' }]} />
+          <View style={[styles.skeletonBubble, { width: '66%', alignSelf: 'flex-end' }]} />
+          <View style={[styles.skeletonBubble, { width: '44%', alignSelf: 'flex-start' }]} />
+          <View style={[styles.skeletonBubble, { width: '72%', alignSelf: 'flex-end' }]} />
+        </View>
+      ) : !peer ? (
         <View style={styles.pairContainer}>
           <View style={styles.pairCard}>
             <View style={styles.pairIcon}>
@@ -1316,76 +1469,92 @@ export function ChatScreen({
             </Pressable>
           )}
 
-          <FlatList
-            ref={listRef}
-            data={filteredMessages}
-            keyExtractor={(item) => item.id}
-            renderItem={renderMessage}
-            initialNumToRender={20}
-            maxToRenderPerBatch={14}
-            windowSize={9}
-            removeClippedSubviews
-            viewabilityConfig={viewabilityConfig}
-            onViewableItemsChanged={onViewableItemsChanged}
-            onScrollToIndexFailed={() => {}}
-            scrollEventThrottle={100}
-            onScroll={(e) => {
-              const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-              const distFromBottom = contentSize.height - layoutMeasurement.height - contentOffset.y;
-              const atBottom = distFromBottom < 120;
-              nearBottomRef.current = atBottom;
-              if (atBottom) {
-                setShowDownArrow(false);
-                setUnreadBelowCount(0);
-              } else if (distFromBottom > 320) {
-                setShowDownArrow(true);
-              }
-            }}
-            contentContainerStyle={
-              filteredMessages.length === 0 ? styles.emptyChatWrap : styles.chatList
-            }
-            ListHeaderComponent={
-              !showStarredOnly && hasMoreMessages ? (
-                <Pressable onPress={handleLoadOlder} disabled={loadingOlder} style={styles.loadOlderBtn}>
-                  <Text style={styles.loadOlderText}>
-                    {loadingOlder ? 'Loading...' : 'Load older messages'}
-                  </Text>
-                </Pressable>
-              ) : null
-            }
-            ListEmptyComponent={
-              <View style={styles.emptyChatCard}>
-                <Text style={styles.emptyChatTitle}>
-                  {showStarredOnly ? 'No starred messages' : 'End-to-end encrypted'}
-                </Text>
-                <Text style={styles.emptyChatSub}>
-                  {showStarredOnly
-                    ? 'Long-press any message and tap Star to pin it here.'
-                    : 'Swipe right to reply, long-press to react, edit, pin, star, or delete.'}
-                </Text>
-              </View>
-            }
-          />
-
-          {showDownArrow && (
-            <Pressable
-              onPress={() => {
-                setShowDownArrow(false);
-                setUnreadBelowCount(0);
-                setUnreadDividerId(null);
-                listRef.current?.scrollToEnd({ animated: true });
+          <View style={styles.listArea}>
+            <FlatList
+              ref={listRef}
+              data={filteredMessages}
+              keyExtractor={(item) => item.id}
+              renderItem={renderMessage}
+              initialNumToRender={18}
+              maxToRenderPerBatch={12}
+              windowSize={9}
+              viewabilityConfig={viewabilityConfig}
+              onViewableItemsChanged={onViewableItemsChanged}
+              onContentSizeChange={() => {
+                if (needsInitialScrollRef.current === 'bottom' && filteredMessages.length > 0) {
+                  needsInitialScrollRef.current = null;
+                  listRef.current?.scrollToEnd({ animated: false });
+                }
               }}
-              style={styles.downArrowBtn}
-              accessibilityLabel="Jump to latest messages"
-            >
-              {unreadBelowCount > 0 && (
-                <View style={styles.unreadPill}>
-                  <Text style={styles.unreadPillText}>{unreadBelowCount}</Text>
+              onScrollToIndexFailed={(info) => {
+                setTimeout(() => {
+                  listRef.current?.scrollToOffset({
+                    offset: Math.max(0, info.averageItemLength * info.index),
+                    animated: false,
+                  });
+                }, 80);
+              }}
+              scrollEventThrottle={100}
+              onScroll={(e) => {
+                const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+                scrollOffsetRef.current = contentOffset.y;
+                const distFromBottom = contentSize.height - layoutMeasurement.height - contentOffset.y;
+                const atBottom = distFromBottom < 120;
+                nearBottomRef.current = atBottom;
+                if (atBottom) {
+                  setShowDownArrow(false);
+                  setUnreadBelowCount(0);
+                } else if (distFromBottom > 320) {
+                  setShowDownArrow(true);
+                }
+              }}
+              contentContainerStyle={
+                filteredMessages.length === 0 ? styles.emptyChatWrap : styles.chatList
+              }
+              ListHeaderComponent={
+                !showStarredOnly && hasMoreMessages ? (
+                  <Pressable onPress={handleLoadOlder} disabled={loadingOlder} style={styles.loadOlderBtn}>
+                    <Text style={styles.loadOlderText}>
+                      {loadingOlder ? 'Loading...' : 'Load older messages'}
+                    </Text>
+                  </Pressable>
+                ) : null
+              }
+              ListEmptyComponent={
+                <View style={styles.emptyChatCard}>
+                  <Text style={styles.emptyChatTitle}>
+                    {showStarredOnly ? 'No starred messages' : 'End-to-end encrypted'}
+                  </Text>
+                  <Text style={styles.emptyChatSub}>
+                    {showStarredOnly
+                      ? 'Long-press any message and tap Star to pin it here.'
+                      : 'Swipe right to reply, long-press to react, edit, pin, star, or delete.'}
+                  </Text>
                 </View>
-              )}
-              <ArrowDown size={18} color={colors.accentText} />
-            </Pressable>
-          )}
+              }
+            />
+
+            {showDownArrow && (
+              <Pressable
+                onPress={() => {
+                  setShowDownArrow(false);
+                  setUnreadBelowCount(0);
+                  setUnreadDividerId(null);
+                  nearBottomRef.current = true;
+                  listRef.current?.scrollToEnd({ animated: true });
+                }}
+                style={styles.downArrowBtn}
+                accessibilityLabel="Jump to latest messages"
+              >
+                {unreadBelowCount > 0 && (
+                  <View style={styles.unreadPill}>
+                    <Text style={styles.unreadPillText}>{unreadBelowCount}</Text>
+                  </View>
+                )}
+                <ArrowDown size={18} color={colors.accentText} />
+              </Pressable>
+            )}
+          </View>
 
           {(replyTarget || editingTarget) && (
             <View style={styles.replyBar}>
@@ -1522,7 +1691,115 @@ export function ChatScreen({
         </Pressable>
       </Modal>
 
-      <MediaViewerModal media={viewerMedia} onClose={() => setViewerMedia(null)} />
+      <MediaViewerModal
+        media={viewerMedia}
+        items={chatMediaItems}
+        initialIndex={
+          viewerMedia
+            ? Math.max(0, chatMediaItems.findIndex((x) => x.id === viewerMedia.id))
+            : 0
+        }
+        onClose={() => setViewerMedia(null)}
+        onReply={(item) => {
+          const target = messages.find((m) => m.id === item.messageId);
+          setViewerMedia(null);
+          if (target) handleReply(target);
+        }}
+        onDelete={(item) => {
+          const target = messages.find((m) => m.id === item.messageId);
+          setViewerMedia(null);
+          if (target) {
+            setActionTarget(target);
+            setTimeout(() => {
+              coveAlert('Delete message', 'Choose how to remove this message.', [
+                { text: 'Cancel', style: 'cancel' },
+                { text: 'Delete for me', style: 'destructive', onPress: () => performDelete(target, false) },
+                ...(target.direction === 'sent'
+                  ? [{ text: 'Delete for everyone', style: 'destructive' as const, onPress: () => performDelete(target, true) }]
+                  : []),
+              ]);
+            }, 80);
+          }
+        }}
+      />
+
+      <Modal
+        visible={Boolean(galleryPreview)}
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => !galleryBusy && setGalleryPreview(null)}
+      >
+        <View style={[styles.galleryPreviewWrap, { paddingTop: insets.top + spacing.sm, paddingBottom: Math.max(insets.bottom, spacing.lg) }]}>
+          <View style={styles.galleryPreviewTop}>
+            <Pressable
+              onPress={() => !galleryBusy && setGalleryPreview(null)}
+              style={styles.hdrBtn}
+            >
+              <X size={18} color={colors.textPrimary} />
+            </Pressable>
+            <View style={styles.galleryChips}>
+              <Pressable
+                onPress={() => setGalleryIsMoment(false)}
+                style={[styles.voiceMomentChip, !galleryIsMoment && styles.voiceMomentActive]}
+              >
+                <Text style={[styles.voiceMomentText, !galleryIsMoment && styles.voiceMomentTextActive]}>
+                  Keep
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setGalleryIsMoment(true)}
+                style={[styles.voiceMomentChip, galleryIsMoment && styles.voiceMomentActive]}
+              >
+                <Clock size={11} color={galleryIsMoment ? colors.accentText : colors.warning} />
+                <Text style={[styles.voiceMomentText, galleryIsMoment && styles.voiceMomentTextActive]}>
+                  24h
+                </Text>
+              </Pressable>
+              {galleryPreview?.kind === 'photo' && (
+                <Pressable
+                  onPress={() => setGalleryHd((v) => !v)}
+                  style={[styles.voiceMomentChip, galleryHd && styles.voiceMomentActive]}
+                >
+                  <Text style={[styles.voiceMomentText, galleryHd && styles.voiceMomentTextActive]}>
+                    HD
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+
+          <View style={styles.galleryPreviewStage}>
+            {galleryPreview?.kind === 'photo' ? (
+              <Image source={{ uri: galleryPreview.uri }} style={styles.galleryPreviewImg} resizeMode="contain" />
+            ) : (
+              <View style={styles.emptyChatCard}>
+                <Video size={32} color={colors.textPrimary} />
+                <Text style={[styles.emptyChatTitle, { marginTop: spacing.sm }]}>
+                  {galleryPreview?.fileName || 'Video ready to send'}
+                </Text>
+              </View>
+            )}
+          </View>
+
+          <View style={styles.galleryPreviewComposer}>
+            <TextInput
+              value={galleryCaption}
+              onChangeText={setGalleryCaption}
+              placeholder="Add a caption..."
+              placeholderTextColor={colors.textMuted}
+              style={styles.input}
+              maxLength={300}
+            />
+            <Pressable
+              onPress={handleConfirmGallerySend}
+              disabled={galleryBusy}
+              style={styles.sendBtn}
+            >
+              <Send size={16} color={colors.accentText} />
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
 
       <Modal visible={serverModalVisible} transparent animationType="fade" onRequestClose={() => setServerModalVisible(false)}>
         <View style={styles.modalBackdrop}>
@@ -1566,6 +1843,15 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bgPrimary },
   wallpaperScrim: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.58)' },
   chatArea: { flex: 1, position: 'relative' },
+  listArea: { flex: 1, position: 'relative' },
+  skeletonWrap: { flex: 1, padding: spacing.lg, justifyContent: 'flex-end', gap: spacing.md },
+  skeletonBubble: { height: 48, borderRadius: radius.lg, backgroundColor: '#121212', borderWidth: 1, borderColor: colors.border },
+  galleryPreviewWrap: { flex: 1, backgroundColor: '#000000', paddingHorizontal: spacing.md, gap: spacing.md },
+  galleryPreviewTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  galleryChips: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  galleryPreviewStage: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  galleryPreviewImg: { width: '100%', height: '100%' },
+  galleryPreviewComposer: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1698,7 +1984,7 @@ const styles = StyleSheet.create({
   downArrowBtn: {
     position: 'absolute',
     right: spacing.lg,
-    bottom: 74,
+    bottom: 14,
     width: 42,
     height: 42,
     borderRadius: radius.full,

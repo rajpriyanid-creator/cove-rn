@@ -10,7 +10,6 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert,
   FlatList,
   Image,
   Pressable,
@@ -39,6 +38,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react-native';
+import { coveAlert } from '../components/CoveDialog';
 import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
 import { compressPhotoForSend, persistMediaToVault } from '../core/media';
 import { sendSharedMemoryToggle } from '../core/session';
@@ -94,9 +94,23 @@ function dateGroupLabel(ts: number): string {
 }
 
 const VaultPhotoThumb = React.memo(function VaultPhotoThumb({ uri }: { uri: string }) {
-  const { uri: resolved } = useDecryptedMediaUri(uri, 'photo');
+  const { uri: resolved } = useDecryptedMediaUri(uri, 'photo', undefined, true);
   if (!resolved) return <View style={styles.thumb} />;
   return <Image source={{ uri: resolved }} style={styles.thumb} resizeMode="cover" fadeDuration={0} />;
+});
+
+const VaultVideoThumb = React.memo(function VaultVideoThumb({ uri }: { uri: string }) {
+  const { uri: resolved } = useDecryptedMediaUri(uri, 'video', undefined, true);
+  return (
+    <View style={styles.mediaIconFill}>
+      {resolved && (
+        <Image source={{ uri: resolved }} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} />
+      )}
+      <View style={styles.playOverlay}>
+        <Play size={20} color={colors.accentText} fill={colors.accentText} />
+      </View>
+    </View>
+  );
 });
 
 export function VaultScreen({
@@ -219,7 +233,7 @@ export function VaultScreen({
 
   const handleBatchDelete = () => {
     const ids = Array.from(selectedIds);
-    Alert.alert('Delete selected', `Delete ${ids.length} item(s) from your Vault?`, [
+    coveAlert('Delete selected', `Delete ${ids.length} item(s) from your Vault?`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete',
@@ -239,7 +253,7 @@ export function VaultScreen({
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('Permission needed', 'Allow gallery access to import media into your Vault.');
+        coveAlert('Permission needed', 'Allow gallery access to import media into your Vault.');
         return;
       }
       const res = await ImagePicker.launchImageLibraryAsync({
@@ -271,7 +285,7 @@ export function VaultScreen({
       }
       await loadVault();
     } catch (err) {
-      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import media.');
+      coveAlert('Import failed', err instanceof Error ? err.message : 'Could not import media.');
     }
   };
 
@@ -310,14 +324,14 @@ export function VaultScreen({
       }
       await loadVault();
     } catch (err) {
-      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import file.');
+      coveAlert('Import failed', err instanceof Error ? err.message : 'Could not import file.');
     }
   };
 
   const handleToggleFlag = useCallback(async (item: ViewerMediaPayload, flag: 'saved' | 'favourite') => {
     if (!item.id) return;
     if (flag === 'saved' && item.isMoment) {
-      Alert.alert('24h moment', 'Moments disappear after 24 hours and cannot be saved.');
+      coveAlert('24h moment', 'Moments disappear after 24 hours and cannot be saved.');
       return;
     }
     const nextVal = !item[flag];
@@ -331,13 +345,13 @@ export function VaultScreen({
     const item = items.find((i) => i.id === payload.id);
     if (!item) return;
     if (item.isMoment) {
-      Alert.alert('24h moment', 'Moments cannot be pinned to Shared memories.');
+      coveAlert('24h moment', 'Moments cannot be pinned to Shared memories.');
       return;
     }
     const next = !item.isSharedMemory;
     const res = await setMediaSharedMemory(item.id, next);
     if (!res.ok) {
-      Alert.alert('Cannot pin', res.error || 'Try again');
+      coveAlert('Cannot pin', res.error || 'Try again');
       return;
     }
     setItems((prev) => prev.map((x) => (x.id === item.id ? { ...x, isSharedMemory: next } : x)));
@@ -355,7 +369,7 @@ export function VaultScreen({
       msgId = m?.id ?? null;
     }
     if (!msgId) {
-      Alert.alert('Not in chat', 'This item was imported directly into your Vault.');
+      coveAlert('Not in chat', 'This item was imported directly into your Vault.');
       return;
     }
     onShowInChat?.(msgId);
@@ -363,7 +377,7 @@ export function VaultScreen({
 
   const handleSendToChat = useCallback((payload: ViewerMediaPayload) => {
     if (payload.kind === 'audio') {
-      Alert.alert('Audio', 'Send voice notes directly from the Chat screen.');
+      coveAlert('Audio', 'Send voice notes directly from the Chat screen.');
       return;
     }
     setViewerIndex(null);
@@ -372,7 +386,7 @@ export function VaultScreen({
 
   const handleDeleteOne = useCallback((payload: ViewerMediaPayload) => {
     if (!payload.id) return;
-    Alert.alert('Remove item', `Delete "${payload.title || 'item'}" from your Vault?`, [
+    coveAlert('Remove item', `Delete "${payload.title || 'item'}" from your Vault?`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete',
@@ -403,12 +417,14 @@ export function VaultScreen({
         <View style={styles.thumbWrap}>
           {item.kind === 'photo' ? (
             <VaultPhotoThumb uri={item.uri} />
+          ) : item.kind === 'video' ? (
+            <VaultVideoThumb uri={item.uri} />
           ) : (
             <View style={styles.mediaIconFill}>
               <View style={styles.playOverlay}>
                 <Play size={20} color={colors.accentText} fill={colors.accentText} />
               </View>
-              {item.kind === 'audio' && <Text style={styles.audioTag}>VOICE</Text>}
+              <Text style={styles.audioTag}>VOICE</Text>
             </View>
           )}
           {item.isMoment ? (

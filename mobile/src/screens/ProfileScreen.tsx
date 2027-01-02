@@ -8,7 +8,6 @@
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -18,6 +17,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import * as ScreenCapture from 'expo-screen-capture';
@@ -34,6 +34,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react-native';
+import { coveAlert } from '../components/CoveDialog';
 import {
   createEncryptedBackupToFolder,
   deleteAllDataPermanently,
@@ -87,6 +88,7 @@ interface ProfileScreenProps {
 
 export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
   const [profile, setProfile] = useState<LocalProfile | null>(null);
   const [peer, setPeer] = useState<PairedPeer | null>(null);
   const [displayName, setDisplayName] = useState('');
@@ -136,12 +138,15 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   }, []);
 
   useEffect(() => {
-    load();
+    if (isFocused) load();
+  }, [isFocused, load]);
+
+  useEffect(() => {
     const unsub = relayClient.subscribe({
       onStateChange: (st) => setRelayState(st),
     });
     return unsub;
-  }, [load]);
+  }, []);
 
   const handleSaveProfile = async () => {
     const cleanName = displayName.trim() || 'You';
@@ -171,7 +176,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
 
   const handlePickAvatar = async () => {
     if (!peer) {
-      Alert.alert('Pair first', 'Pair with your contact to share your encrypted profile photo.');
+      coveAlert('Pair first', 'Pair with your contact to share your encrypted profile photo.');
       return;
     }
     try {
@@ -188,9 +193,9 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
       const id = await generateId('avatar');
       const stored = await persistMediaToVault(compressed, id, 'photo', 'image/jpeg');
       await sendProfileSync(peer, displayName.trim() || 'You', stored.uri);
-      Alert.alert('Updated', 'Your encrypted profile photo was sent to your contact.');
+      coveAlert('Updated', 'Your encrypted profile photo was sent to your contact.');
     } catch (err) {
-      Alert.alert('Avatar error', err instanceof Error ? err.message : 'Could not update avatar.');
+      coveAlert('Avatar error', err instanceof Error ? err.message : 'Could not update avatar.');
     }
   };
 
@@ -207,16 +212,15 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
       const wpId = await generateId('wallpaper');
       const stored = await persistMediaToVault(compressed, wpId, 'photo', 'image/jpeg');
       await handleToggle('chatWallpaper', stored.uri);
-      onProfileChanged?.();
     } catch (err) {
-      Alert.alert('Wallpaper error', err instanceof Error ? err.message : 'Could not set wallpaper.');
+      coveAlert('Wallpaper error', err instanceof Error ? err.message : 'Could not set wallpaper.');
     }
   };
 
   const handleTestRelay = async () => {
     const cleanUrl = normalizeServerUrl(serverUrl);
     if (!cleanUrl) {
-      Alert.alert('Enter server URL', 'Enter your Cove server URL first.');
+      coveAlert('Enter server URL', 'Enter your Cove server URL first.');
       return;
     }
     try {
@@ -256,11 +260,11 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
 
   const handleSavePin = async () => {
     if (!/^\d{4,6}$/.test(newPin.trim())) {
-      Alert.alert('Invalid PIN', 'Enter a 4 to 6 digit numeric PIN.');
+      coveAlert('Invalid PIN', 'Enter a 4 to 6 digit numeric PIN.');
       return;
     }
     if (newPin.trim() !== confirmPin.trim()) {
-      Alert.alert('PIN mismatch', 'Both PIN entries must match.');
+      coveAlert('PIN mismatch', 'Both PIN entries must match.');
       return;
     }
     const saltHex = await generatePinSaltHex();
@@ -272,13 +276,13 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     setNewPin('');
     setConfirmPin('');
     onProfileChanged?.();
-    Alert.alert('App Lock enabled', 'Cove will lock automatically and hide previews in the app switcher.');
+    coveAlert('App Lock enabled', 'Cove will lock automatically and hide previews in the app switcher.');
   };
 
   const handleRunBackupAction = async () => {
     const pass = backupPass.trim();
     if (pass.length < 6) {
-      Alert.alert('Passphrase too short', 'Use at least 6 characters to encrypt your backup.');
+      coveAlert('Passphrase too short', 'Use at least 6 characters to encrypt your backup.');
       return;
     }
     setBackupBusy(true);
@@ -287,7 +291,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
         const res = await createEncryptedBackupToFolder(pass, pickNewBackupFolder);
         setBackupModalMode(null);
         setBackupPass('');
-        Alert.alert(
+        coveAlert(
           'Encrypted backup saved',
           `Saved ${res.messageCount} messages and ${res.mediaCount} Vault items (${(res.sizeBytes / 1024).toFixed(0)} KB). Survives uninstall & works on any phone with your passphrase.`,
         );
@@ -298,13 +302,13 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
         await ensureRelaySession().catch(() => {});
         await load();
         onProfileChanged?.();
-        Alert.alert(
+        coveAlert(
           'Restore complete',
           `Restored ${res.peerCount} contact(s), ${res.messageCount} messages, and ${res.mediaCount} Vault items.`,
         );
       }
     } catch (err) {
-      Alert.alert('Backup error', err instanceof Error ? err.message : 'Operation failed');
+      coveAlert('Backup error', err instanceof Error ? err.message : 'Operation failed');
     } finally {
       setBackupBusy(false);
     }
@@ -312,7 +316,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
 
   const handleConfirmWipeAll = async () => {
     if (wipeConfirmText.trim().toUpperCase() !== 'DELETE') {
-      Alert.alert('Type DELETE', 'Type DELETE in all caps to permanently erase all data.');
+      coveAlert('Type DELETE', 'Type DELETE in all caps to permanently erase all data.');
       return;
     }
     setWipeBusy(true);
@@ -323,21 +327,21 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
       setWipeAlsoBackup(false);
       await load();
       onProfileChanged?.();
-      Alert.alert(
+      coveAlert(
         'All data deleted',
         wipeAlsoBackup
           ? 'Local data, keys, Vault media, and your saved backup file were permanently wiped.'
           : 'Local data, keys, and Vault media were permanently wiped. Your external backup file (if any) was kept.',
       );
     } catch (err) {
-      Alert.alert('Wipe error', err instanceof Error ? err.message : 'Could not wipe all data');
+      coveAlert('Wipe error', err instanceof Error ? err.message : 'Could not wipe all data');
     } finally {
       setWipeBusy(false);
     }
   };
 
   const handleOpenNuclearWipe = () => {
-    Alert.alert(
+    coveAlert(
       'CAUTION: Delete all data?',
       'This permanently deletes your identity keys, paired contact, ALL messages, ALL Vault photos/videos/voice notes, call history, and settings. This cannot be undone unless you have an encrypted backup.',
       [
@@ -359,11 +363,11 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     await vacuumDatabase();
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     await load();
-    Alert.alert('Done', 'Storage optimized.');
+    coveAlert('Done', 'Storage optimized.');
   };
 
   const handleClearMessages = () => {
-    Alert.alert(
+    coveAlert(
       'Clear chats',
       'Deletes all messages and unsent queued actions from THIS device only. Saved Vault media stays intact.',
       [
@@ -382,7 +386,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   };
 
   const handleUnpair = () => {
-    Alert.alert(
+    coveAlert(
       'Unpair contact',
       'Removes your contact from this device, deletes queued messages and relay media for this pair, and notifies your contact (even if offline). Existing local Vault items remain on this phone.',
       [
