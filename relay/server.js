@@ -15,6 +15,7 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer } from 'ws';
+import { FcmPushSender } from './push.js';
 import { expressRateLimit, RateLimiter } from './rate_limit.js';
 import { createRelayStores } from './storage.js';
 import {
@@ -72,6 +73,7 @@ function generateInviteCode() {
 
 async function main() {
   const { stateStore, blobStore, nonceTtlMs } = await createRelayStores({ dataDir: DATA_DIR });
+  const pushSender = new FcmPushSender(process.env.FCM_SERVICE_ACCOUNT_JSON || '');
   const limiter = new RateLimiter();
   const sockets = new Map(); // deviceId -> WebSocket
   const wsByIp = new Map(); // ip -> count
@@ -109,13 +111,22 @@ async function main() {
   async function peerPayload(peerId, pairMeta) {
     const d = await stateStore.getDevice(peerId);
     if (!d) return null;
+    const showLastSeen = await stateStore.getShowLastSeen(peerId);
     return {
       deviceId: peerId,
       publicKeys: d.publicKeys,
       pairedAt: pairMeta.pairedAt,
       online: sockets.has(peerId),
-      lastSeenAt: d.lastSeenAt ?? null,
+      lastSeenAt: showLastSeen ? (d.lastSeenAt ?? null) : null,
     };
+  }
+
+  function triggerWakePush(deviceId, eventType, extra) {
+    if (!pushSender.enabled) return;
+    stateStore
+      .getPushToken(deviceId)
+      .then((tok) => (tok ? pushSender.sendWakePush(tok, eventType, extra) : null))
+      .catch(() => {});
   }
 
   function requireRegistrationSecret(req, res, next) {
@@ -321,6 +332,27 @@ async function main() {
     }
   });
 
+  app.post('/api/devices/push-token', authMiddleware, jsonSmall, async (req, res) => {
+    try {
+      const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      if (token.length > 4096) return res.status(400).json({ error: 'Invalid push token' });
+      await stateStore.setPushToken(req.device.deviceId, token || null, 'android');
+      return res.json({ ok: true, pushEnabled: pushSender.enabled });
+    } catch {
+      return res.status(500).json({ error: 'Could not save push token' });
+    }
+  });
+
+  app.post('/api/devices/presence-privacy', authMiddleware, jsonSmall, async (req, res) => {
+    try {
+      const showLastSeen = req.body?.showLastSeen !== false;
+      await stateStore.setShowLastSeen(req.device.deviceId, showLastSeen);
+      return res.json({ ok: true, showLastSeen });
+    } catch {
+      return res.status(500).json({ error: 'Could not update presence privacy' });
+    }
+  });
+
   app.post('/api/pairing/invite', authMiddleware, inviteLimiter, async (req, res) => {
     try {
       const now = Date.now();
@@ -458,6 +490,9 @@ async function main() {
       const deliveredLive = result.stored
         ? sendWs(env.recipientDeviceId, { type: 'envelope:new', envelope: env })
         : false;
+      if (result.stored && !deliveredLive && env.kind === 'msg') {
+        triggerWakePush(env.recipientDeviceId, 'new_message');
+      }
       return res.json({
         id: env.id,
         stored: result.stored,
@@ -803,6 +838,16 @@ async function main() {
           if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT) break;
           sendWs(authedDeviceId, { type: 'envelope:new', envelope: env });
         }
+        // Flush any 45s buffered encrypted call signals for waking callees
+        const bufferedSignals = await stateStore.popBufferedCallSignals(authedDeviceId);
+        for (const sig of bufferedSignals) {
+          if (ws.bufferedAmount > WS_BACKPRESSURE_LIMIT) break;
+          sendWs(authedDeviceId, {
+            type: 'signal',
+            fromDeviceId: sig.fromDeviceId,
+            envelope: sig.envelope,
+          });
+        }
         return;
       }
 
@@ -853,6 +898,9 @@ async function main() {
         const deliveredLive = result.stored
           ? sendWs(env.recipientDeviceId, { type: 'envelope:new', envelope: env })
           : false;
+        if (result.stored && !deliveredLive && env.kind === 'msg') {
+          triggerWakePush(env.recipientDeviceId, 'new_message');
+        }
         try {
           ws.send(
             JSON.stringify({
@@ -929,11 +977,16 @@ async function main() {
           } catch {}
           return;
         }
-        sendWs(msg.toDeviceId, {
+        const deliveredSignal = sendWs(msg.toDeviceId, {
           type: 'signal',
           fromDeviceId: authedDeviceId,
           envelope: validated.envelope,
         });
+        if (!deliveredSignal) {
+          // Hold encrypted call offer + ICE candidates for 45s so a waking callee connects
+          await stateStore.bufferCallSignal(msg.toDeviceId, authedDeviceId, validated.envelope, 45_000);
+          triggerWakePush(msg.toDeviceId, 'incoming_call', { callId: validated.envelope.id });
+        }
       }
       } catch (err) {
         console.error('WS message handler error:', err?.message || err);
@@ -952,8 +1005,14 @@ async function main() {
         const lastSeenAt = Date.now();
         await stateStore.touchDeviceLastSeen(authedDeviceId, lastSeenAt).catch(() => {});
         const myPeers = await stateStore.listPeersFor(authedDeviceId).catch(() => []);
+        const showLastSeen = await stateStore.getShowLastSeen(authedDeviceId).catch(() => true);
         for (const [peerId] of myPeers) {
-          sendWs(peerId, { type: 'presence', deviceId: authedDeviceId, online: false, lastSeenAt });
+          sendWs(peerId, {
+            type: 'presence',
+            deviceId: authedDeviceId,
+            online: false,
+            lastSeenAt: showLastSeen ? lastSeenAt : null,
+          });
         }
       }
     });

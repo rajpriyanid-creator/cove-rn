@@ -17,6 +17,7 @@ const ACKED_ID_TTL_MS = 5 * 60 * 1000;
 const QUARANTINE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_QUARANTINE_ITEMS = 500;
 const NONCE_TTL_MS = 5 * 60 * 1000;
+const CALL_SIGNAL_TTL_MS = 45 * 1000;
 
 export function scopedAckKey(recipientDeviceId, envelopeId) {
   return `${recipientDeviceId}:${envelopeId}`;
@@ -35,6 +36,9 @@ export class JsonFileStateStore {
     this.quarantine = new Map(); // `${recipientDeviceId}:${envelopeId}` -> { recipientDeviceId, envelopeId, senderDeviceId, reason, quarantinedAt, expiresAt }
     this.blobs = new Map(); // blobId -> { blobId, senderDeviceId, recipientDeviceId, sizeBytes, expiresAt }
     this.nonces = new Map(); // nonceHash -> { deviceId, expiresAt }
+    this.pushTokens = new Map(); // deviceId -> { token, platform, updatedAt }
+    this.privacyPrefs = new Map(); // deviceId -> { showLastSeen: boolean }
+    this.pendingCallSignals = new Map(); // recipientDeviceId -> [{ fromDeviceId, envelope, expiresAt }]
     this.saveTimer = null;
     this.saveInFlight = false;
     this.saveDirty = false;
@@ -68,6 +72,8 @@ export class JsonFileStateStore {
     for (const [k, v] of raw.quarantine || []) this.quarantine.set(k, v);
     for (const b of raw.blobs || []) this.blobs.set(b.blobId, b);
     for (const [k, v] of raw.nonces || []) this.nonces.set(k, v);
+    for (const [k, v] of raw.pushTokens || []) this.pushTokens.set(k, v);
+    for (const [k, v] of raw.privacyPrefs || []) this.privacyPrefs.set(k, v);
     this.loaded = true;
     await this.sweepExpired(Date.now());
   }
@@ -112,6 +118,8 @@ export class JsonFileStateStore {
         quarantine: Array.from(this.quarantine.entries()),
         blobs: Array.from(this.blobs.values()),
         nonces: Array.from(this.nonces.entries()),
+        pushTokens: Array.from(this.pushTokens.entries()),
+        privacyPrefs: Array.from(this.privacyPrefs.entries()),
       };
       fh = await fsp.open(tmp, 'w', 0o600);
       await fh.writeFile(JSON.stringify(snapshot), 'utf8');
@@ -378,6 +386,44 @@ export class JsonFileStateStore {
     return new Set(this.blobs.keys());
   }
 
+  async setPushToken(deviceId, token, platform = 'android') {
+    if (!token) {
+      this.pushTokens.delete(deviceId);
+    } else {
+      this.pushTokens.set(deviceId, { token, platform, updatedAt: Date.now() });
+    }
+    await this.flush();
+  }
+
+  async getPushToken(deviceId) {
+    return this.pushTokens.get(deviceId)?.token || null;
+  }
+
+  async setShowLastSeen(deviceId, showLastSeen) {
+    this.privacyPrefs.set(deviceId, { showLastSeen: Boolean(showLastSeen) });
+    await this.flush();
+  }
+
+  async getShowLastSeen(deviceId) {
+    const rec = this.privacyPrefs.get(deviceId);
+    return rec ? rec.showLastSeen !== false : true;
+  }
+
+  async bufferCallSignal(recipientDeviceId, fromDeviceId, envelope, ttlMs = CALL_SIGNAL_TTL_MS) {
+    const now = Date.now();
+    const list = (this.pendingCallSignals.get(recipientDeviceId) || []).filter((x) => x.expiresAt > now);
+    if (list.length >= 64) list.shift();
+    list.push({ fromDeviceId, envelope, expiresAt: now + ttlMs });
+    this.pendingCallSignals.set(recipientDeviceId, list);
+  }
+
+  async popBufferedCallSignals(recipientDeviceId) {
+    const now = Date.now();
+    const list = (this.pendingCallSignals.get(recipientDeviceId) || []).filter((x) => x.expiresAt > now);
+    this.pendingCallSignals.delete(recipientDeviceId);
+    return list;
+  }
+
   async sweepExpired(now = Date.now()) {
     let changed = false;
     const expiredBlobIds = [];
@@ -420,6 +466,11 @@ export class JsonFileStateStore {
         this.blobs.delete(id);
         changed = true;
       }
+    }
+    for (const [recId, list] of this.pendingCallSignals.entries()) {
+      const kept = list.filter((x) => x.expiresAt > now);
+      if (kept.length === 0) this.pendingCallSignals.delete(recId);
+      else this.pendingCallSignals.set(recId, kept);
     }
     if (changed) this.scheduleSave();
     return expiredBlobIds;
@@ -508,8 +559,26 @@ export class PostgresStateStore {
         size_bytes BIGINT NOT NULL,
         expires_at BIGINT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS push_tokens (
+        device_id TEXT PRIMARY KEY,
+        token TEXT NOT NULL,
+        platform TEXT NOT NULL DEFAULT 'android',
+        updated_at BIGINT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS privacy_prefs (
+        device_id TEXT PRIMARY KEY,
+        show_last_seen BOOLEAN NOT NULL DEFAULT TRUE
+      );
+      CREATE TABLE IF NOT EXISTS pending_call_signals (
+        id BIGSERIAL PRIMARY KEY,
+        recipient_device_id TEXT NOT NULL,
+        from_device_id TEXT NOT NULL,
+        envelope JSONB NOT NULL,
+        expires_at BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_sig_rec ON pending_call_signals(recipient_device_id, expires_at);
       INSERT INTO schema_migrations (version, applied_at)
-      VALUES (1, $1) ON CONFLICT (version) DO NOTHING;
+      VALUES (2, $1) ON CONFLICT (version) DO NOTHING;
     `, [Date.now()]);
   }
 
@@ -878,7 +947,58 @@ export class PostgresStateStore {
     return new Set(r.rows.map((row) => row.blob_id));
   }
 
+  async setPushToken(deviceId, token, platform = 'android') {
+    if (!token) {
+      await this.pool.query('DELETE FROM push_tokens WHERE device_id = $1', [deviceId]);
+    } else {
+      await this.pool.query(
+        'INSERT INTO push_tokens (device_id, token, platform, updated_at) VALUES ($1,$2,$3,$4) ON CONFLICT (device_id) DO UPDATE SET token=$2, platform=$3, updated_at=$4',
+        [deviceId, token, platform, Date.now()],
+      );
+    }
+  }
+
+  async getPushToken(deviceId) {
+    const r = await this.pool.query('SELECT token FROM push_tokens WHERE device_id = $1', [deviceId]);
+    return r.rows[0]?.token || null;
+  }
+
+  async setShowLastSeen(deviceId, showLastSeen) {
+    await this.pool.query(
+      'INSERT INTO privacy_prefs (device_id, show_last_seen) VALUES ($1,$2) ON CONFLICT (device_id) DO UPDATE SET show_last_seen=$2',
+      [deviceId, Boolean(showLastSeen)],
+    );
+  }
+
+  async getShowLastSeen(deviceId) {
+    const r = await this.pool.query('SELECT show_last_seen FROM privacy_prefs WHERE device_id = $1', [deviceId]);
+    return r.rowCount === 0 ? true : Boolean(r.rows[0].show_last_seen);
+  }
+
+  async bufferCallSignal(recipientDeviceId, fromDeviceId, envelope, ttlMs = CALL_SIGNAL_TTL_MS) {
+    await this.pool.query(
+      'INSERT INTO pending_call_signals (recipient_device_id, from_device_id, envelope, expires_at) VALUES ($1,$2,$3,$4)',
+      [recipientDeviceId, fromDeviceId, JSON.stringify(envelope), Date.now() + ttlMs],
+    );
+  }
+
+  async popBufferedCallSignals(recipientDeviceId) {
+    const r = await this.pool.query(
+      'DELETE FROM pending_call_signals WHERE recipient_device_id = $1 RETURNING from_device_id, envelope, expires_at',
+      [recipientDeviceId],
+    );
+    const now = Date.now();
+    return r.rows
+      .filter((row) => Number(row.expires_at) > now)
+      .map((row) => ({
+        fromDeviceId: row.from_device_id,
+        envelope: row.envelope,
+        expiresAt: Number(row.expires_at),
+      }));
+  }
+
   async sweepExpired(now = Date.now()) {
+    await this.pool.query('DELETE FROM pending_call_signals WHERE expires_at <= $1', [now]);
     await this.pool.query('DELETE FROM nonces WHERE expires_at <= $1', [now]);
     await this.pool.query('DELETE FROM invites WHERE expires_at <= $1', [now]);
     await this.pool.query('DELETE FROM recent_acked_ids WHERE acked_at <= $1', [now - ACKED_ID_TTL_MS]);

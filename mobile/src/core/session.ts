@@ -31,6 +31,7 @@ import {
   MediaBlobExpiredError,
   uploadEncryptedMedia,
 } from './media';
+import { fetchNativeFcmToken } from './notifications';
 import { normalizeServerUrl, PeerResponse, relayClient, RejectReason, SignalPayload } from './relay';
 import {
   bumpOutboxAttempt,
@@ -417,6 +418,28 @@ export async function sendMessageDelete(peer: PairedPeer, messageId: string): Pr
   await flushOutbox().catch(() => {});
 }
 
+export async function syncPushTokenToRelay(): Promise<void> {
+  if (!relayClient.isRegistered) return;
+  const token = await fetchNativeFcmToken();
+  if (token) {
+    await relayClient.registerPushToken(token).catch(() => {});
+  }
+}
+
+export async function sendDeliveredReceipt(peer: PairedPeer, messageIds: string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(messageIds)).slice(0, 200);
+  if (uniqueIds.length === 0) return;
+  const outboxId = await generateId('dlvr');
+  await enqueueOutbox({
+    id: outboxId,
+    kind: 'receipt',
+    peerId: peer.deviceId,
+    targetId: uniqueIds[0],
+    payloadJson: JSON.stringify({ messageIds: uniqueIds, status: 'delivered' }),
+  });
+  await flushOutbox().catch(() => {});
+}
+
 export async function sendReadReceipt(peer: PairedPeer, messageIds: string[]): Promise<void> {
   const uniqueIds = Array.from(new Set(messageIds)).slice(0, 200);
   if (uniqueIds.length === 0) return;
@@ -492,7 +515,9 @@ export async function flushOutbox(): Promise<void> {
             myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
           });
           await relayClient.sendEnvelope(env);
-          await markReadReceiptsSent(payload.messageIds);
+          if (payload.status === 'read') {
+            await markReadReceiptsSent(payload.messageIds);
+          }
           await markOutboxDone(item.id);
         }
       } catch {
@@ -725,6 +750,10 @@ export async function processIncomingEnvelope(
       // 1.5 Delete relay blob strictly AFTER both saveMediaItem and saveMessage succeed
       if (saved && blobIdToDeleteAfterCommit) {
         relayClient.deleteMediaBlob(blobIdToDeleteAfterCommit).catch(() => {});
+      }
+      if (saved) {
+        // 2.4 Send real delivered receipt (two grey ticks) via persistent outbox
+        sendDeliveredReceipt(peer, [envelope.id]).catch(() => {});
       }
       // Always ACK envelope once durable message row (+ mediaRefJson if failed) is persisted safely
       await relayClient.ackEnvelopes([envelope.id]).catch(() => {});

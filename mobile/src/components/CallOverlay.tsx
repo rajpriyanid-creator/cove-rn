@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useKeepAwake } from 'expo-keep-awake';
 import { RTCView } from 'react-native-webrtc';
 import {
+  ChevronDown,
   Mic,
   MicOff,
   Phone,
@@ -10,6 +12,8 @@ import {
   RefreshCw,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react-native';
 import { ActiveCallSnapshot, webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
@@ -29,6 +33,8 @@ const IDLE_CALL: ActiveCallSnapshot = {
   direction: 'outgoing',
   muted: false,
   cameraOff: false,
+  speakerOn: false,
+  minimized: false,
   durationSec: 0,
   localStream: null,
   remoteStream: null,
@@ -37,9 +43,11 @@ const IDLE_CALL: ActiveCallSnapshot = {
   error: null,
 };
 
-/**
- * Isolated call host so 1s call timer ticks NEVER re-render the tab navigator.
- */
+function VideoKeepAwake() {
+  useKeepAwake();
+  return null;
+}
+
 export function CallOverlayHost({ onCallEnded }: { onCallEnded?: () => void }) {
   const [call, setCall] = useState<ActiveCallSnapshot>(IDLE_CALL);
 
@@ -77,14 +85,36 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
               ? 'Connecting...'
               : formatTimer(call.durationSec);
 
+  // Minimized floating call pill (Android Back minimizes instead of hanging up)
+  if (call.minimized) {
+    return (
+      <Pressable
+        onPress={() => webrtcCallManager.setMinimized(false)}
+        style={[styles.miniPill, { top: insets.top + 8 }]}
+      >
+        <Phone size={14} color={colors.success} />
+        <Text style={styles.miniText} numberOfLines={1}>
+          {call.peerName} · {statusLabel} · Tap to return
+        </Text>
+      </Pressable>
+    );
+  }
+
   return (
     <Modal
       visible
       animationType="fade"
       statusBarTranslucent
       transparent={false}
-      onRequestClose={() => webrtcCallManager.declineOrHangup()}
+      onRequestClose={() => {
+        if (call.phase === 'ringing' && call.direction === 'incoming') {
+          webrtcCallManager.setMinimized(true);
+        } else if (call.phase !== 'ended') {
+          webrtcCallManager.setMinimized(true);
+        }
+      }}
     >
+      {isVideo && call.phase !== 'ended' && <VideoKeepAwake />}
       <View
         style={[
           styles.container,
@@ -115,11 +145,21 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
           </View>
         ) : null}
 
-        <View style={styles.topMeta}>
-          <Text style={styles.peerName}>{call.peerName}</Text>
-          <Text style={[styles.statusText, call.phase === 'ended' && call.error && styles.errorText]}>
-            {statusLabel}
-          </Text>
+        <View style={styles.topBar}>
+          <Pressable
+            onPress={() => webrtcCallManager.setMinimized(true)}
+            style={styles.minBtn}
+            accessibilityLabel="Minimize call"
+          >
+            <ChevronDown size={20} color={colors.textPrimary} />
+          </Pressable>
+          <View style={styles.topMeta}>
+            <Text style={styles.peerName}>{call.peerName}</Text>
+            <Text style={[styles.statusText, call.phase === 'ended' && call.error && styles.errorText]}>
+              {statusLabel}
+            </Text>
+          </View>
+          <View style={styles.spacerBtn} />
         </View>
 
         {call.phase !== 'ended' && (
@@ -153,9 +193,25 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
                   accessibilityLabel="Toggle mute"
                 >
                   {call.muted ? (
-                    <MicOff size={22} color={colors.accentText} />
+                    <MicOff size={20} color={colors.accentText} />
                   ) : (
-                    <Mic size={22} color={colors.textPrimary} />
+                    <Mic size={20} color={colors.textPrimary} />
+                  )}
+                </Pressable>
+
+                <Pressable
+                  onPress={() => webrtcCallManager.toggleSpeaker()}
+                  style={({ pressed }) => [
+                    styles.ctrlBtn,
+                    call.speakerOn && styles.ctrlActive,
+                    pressed && styles.pressed,
+                  ]}
+                  accessibilityLabel="Toggle speaker"
+                >
+                  {call.speakerOn ? (
+                    <Volume2 size={20} color={colors.accentText} />
+                  ) : (
+                    <VolumeX size={20} color={colors.textPrimary} />
                   )}
                 </Pressable>
 
@@ -171,9 +227,9 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
                       accessibilityLabel="Toggle camera"
                     >
                       {call.cameraOff ? (
-                        <VideoOff size={22} color={colors.accentText} />
+                        <VideoOff size={20} color={colors.accentText} />
                       ) : (
-                        <Video size={22} color={colors.textPrimary} />
+                        <Video size={20} color={colors.textPrimary} />
                       )}
                     </Pressable>
                     <Pressable
@@ -181,7 +237,7 @@ export function CallOverlay({ call }: { call: ActiveCallSnapshot }) {
                       style={({ pressed }) => [styles.ctrlBtn, pressed && styles.pressed]}
                       accessibilityLabel="Switch camera"
                     >
-                      <RefreshCw size={20} color={colors.textPrimary} />
+                      <RefreshCw size={18} color={colors.textPrimary} />
                     </Pressable>
                   </>
                 )}
@@ -209,21 +265,58 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: spacing.xl,
   },
+  miniPill: {
+    position: 'absolute',
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    backgroundColor: colors.cardElevated,
+    borderWidth: 1,
+    borderColor: colors.success,
+    borderRadius: radius.full,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    maxWidth: '90%',
+    zIndex: 50,
+  },
+  miniText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    marginTop: spacing.md,
+  },
+  minBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.full,
+    backgroundColor: colors.overlay,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  spacerBtn: {
+    width: 40,
+  },
   topMeta: {
     alignItems: 'center',
-    marginTop: spacing.xxl,
     backgroundColor: colors.overlay,
     paddingVertical: spacing.md,
     paddingHorizontal: spacing.xl,
     borderRadius: radius.lg,
-    alignSelf: 'center',
-    maxWidth: '88%',
+    maxWidth: '72%',
   },
   peerName: {
-    fontSize: 24,
+    fontSize: 22,
     fontWeight: '700',
     color: colors.textPrimary,
-    letterSpacing: -0.5,
+    letterSpacing: -0.4,
   },
   statusText: {
     fontSize: 13,
@@ -248,14 +341,19 @@ const styles = StyleSheet.create({
   },
   controls: {
     flexDirection: 'row',
-    justifyContent: 'center',
     alignItems: 'center',
-    gap: spacing.lg,
-    marginBottom: spacing.lg,
+    justifyContent: 'space-evenly',
+    backgroundColor: colors.overlay,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.full,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    gap: spacing.xs,
   },
   ctrlBtn: {
-    width: 58,
-    height: 58,
+    width: 50,
+    height: 50,
     borderRadius: radius.full,
     backgroundColor: colors.cardElevated,
     borderWidth: 1,
@@ -268,18 +366,18 @@ const styles = StyleSheet.create({
     borderColor: colors.accent,
   },
   endBtn: {
-    width: 66,
-    height: 66,
+    width: 58,
+    height: 58,
     borderRadius: radius.full,
     backgroundColor: colors.danger,
     alignItems: 'center',
     justifyContent: 'center',
   },
   acceptBtn: {
-    width: 66,
-    height: 66,
+    width: 58,
+    height: 58,
     borderRadius: radius.full,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.success,
     alignItems: 'center',
     justifyContent: 'center',
   },

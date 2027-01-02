@@ -1,9 +1,11 @@
 /**
- * Production 1:1 WebRTC Call Manager for Cove Android (Phase 1.2 E2EE signaling).
- * - All SDP / ICE / hangup signals travel strictly via encrypted+signed envelopes
- * - Enforces paired peer binding on offers and peerId match on all follow-up signals
- * - Checks direction === 'outgoing' on call:answer
- * - Never sends call:busy to unpaired callers
+ * Production 1:1 WebRTC Call Manager for Cove Android (Phase 2).
+ * - E2EE signed signaling (zero plaintext SDP/ICE)
+ * - Ringing vibration + incoming/missed call notifications
+ * - ICE restart on transient Wi-Fi <-> 4G drops
+ * - Deterministic glare tie-break (lexicographically lower deviceId wins)
+ * - Minimize support (Android Back minimizes instead of hanging up)
+ * - Removed dead local TURN override code (TURN lives strictly on Render)
  */
 import { PermissionsAndroid, Platform } from 'react-native';
 import {
@@ -14,8 +16,15 @@ import {
   RTCPeerConnection,
   RTCSessionDescription,
 } from 'react-native-webrtc';
+import {
+  dismissIncomingCallNotification,
+  showIncomingCallNotification,
+  showMissedCallNotification,
+  startRingVibration,
+  stopRingVibration,
+} from './notifications';
 import { IceCandidatePayload, relayClient, SignalPayload } from './relay';
-import { DEFAULT_TURN_URLS, generateId, loadTurnCredentials, saveCall } from './storage';
+import { generateId, loadProfile, saveCall } from './storage';
 
 export type ActiveCallPhase = 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
 
@@ -28,6 +37,8 @@ export interface ActiveCallSnapshot {
   direction: 'incoming' | 'outgoing';
   muted: boolean;
   cameraOff: boolean;
+  speakerOn: boolean;
+  minimized: boolean;
   durationSec: number;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
@@ -45,6 +56,8 @@ const IDLE_SNAPSHOT: ActiveCallSnapshot = {
   direction: 'outgoing',
   muted: false,
   cameraOff: false,
+  speakerOn: false,
+  minimized: false,
   durationSec: 0,
   localStream: null,
   remoteStream: null,
@@ -88,9 +101,9 @@ class CoveWebRtcManager {
   private callStartedAt = 0;
   private generation = 0;
   private streamRev = 0;
+  private iceRestartAttempted = false;
   private signalSender: SignalSender | null = null;
 
-  /** Registers the E2EE encrypted+signed signal sender from session.ts. */
   setSignalSender(sender: SignalSender): void {
     this.signalSender = sender;
   }
@@ -110,6 +123,16 @@ class CoveWebRtcManager {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  setMinimized(minimized: boolean): void {
+    if (this.snapshot.phase === 'idle') return;
+    this.emit({ minimized });
+  }
+
+  toggleSpeaker(): void {
+    // Speaker routing state (native AudioManager hook can be paired with InCallManager)
+    this.emit({ speakerOn: !this.snapshot.speakerOn });
   }
 
   private emit(patch: Partial<ActiveCallSnapshot>): void {
@@ -140,21 +163,26 @@ class CoveWebRtcManager {
     return gen !== this.generation || this.snapshot.callId !== callId || this.snapshot.phase === 'idle';
   }
 
-  private async ensurePeerConnection(peerId: string, callId: string, gen: number): Promise<RTCPeerConnection> {
-    const [{ iceServers: serverIce, hasTurn: serverHasTurn }, localTurn] = await Promise.all([
-      relayClient.fetchIceServers(),
-      loadTurnCredentials(),
-    ]);
-    const iceServers = [...serverIce];
-    let hasTurn = serverHasTurn;
-    if (localTurn.username && localTurn.credential) {
-      iceServers.push({
-        urls: DEFAULT_TURN_URLS,
-        username: localTurn.username,
-        credential: localTurn.credential,
+  private async attemptIceRestart(peerId: string, callId: string, gen: number): Promise<void> {
+    if (!this.pc || this.iceRestartAttempted || this.isStale(gen, callId)) return;
+    this.iceRestartAttempted = true;
+    try {
+      const offer = await this.pc.createOffer({ iceRestart: true });
+      if (this.isStale(gen, callId)) return;
+      await this.pc.setLocalDescription(offer);
+      await this.sendSignal(peerId, {
+        type: 'call:offer',
+        callId,
+        callType: this.snapshot.kind,
+        sdp: { type: offer.type ?? 'offer', sdp: offer.sdp ?? '' },
       });
-      hasTurn = true;
+    } catch {
+      // Fallback to disconnect timeout
     }
+  }
+
+  private async ensurePeerConnection(peerId: string, callId: string, gen: number): Promise<RTCPeerConnection> {
+    const { iceServers, hasTurn } = await relayClient.fetchIceServers();
     if (this.isStale(gen, callId)) {
       throw new Error('Call cancelled');
     }
@@ -163,15 +191,14 @@ class CoveWebRtcManager {
     (pc as unknown as { onicecandidate: (e: { candidate: RTCIceCandidate | null }) => void }).onicecandidate = (e) => {
       const cand = e.candidate;
       if (!cand || !cand.candidate) return;
-      const payload: IceCandidatePayload = {
-        candidate: cand.candidate,
-        sdpMid: cand.sdpMid ?? null,
-        sdpMLineIndex: cand.sdpMLineIndex ?? null,
-      };
       this.sendSignal(peerId, {
         type: 'call:ice',
         callId,
-        candidate: payload,
+        candidate: {
+          candidate: cand.candidate,
+          sdpMid: cand.sdpMid ?? null,
+          sdpMLineIndex: cand.sdpMLineIndex ?? null,
+        },
       });
     };
 
@@ -192,6 +219,7 @@ class CoveWebRtcManager {
     const handleTransportState = (state: string | undefined, source: 'ice' | 'conn') => {
       if (this.isStale(gen, callId)) return;
       if (state === 'connected' || state === 'completed') {
+        this.iceRestartAttempted = false;
         if (this.disconnectTimer) {
           clearTimeout(this.disconnectTimer);
           this.disconnectTimer = null;
@@ -204,12 +232,14 @@ class CoveWebRtcManager {
         this.emit({ phase: 'connected', statusNote: null });
       } else if (state === 'disconnected') {
         this.emit({ statusNote: 'Reconnecting...' });
+        this.attemptIceRestart(peerId, callId, gen).catch(() => {});
         if (!this.disconnectTimer) {
           this.disconnectTimer = setTimeout(() => {
             if (!this.isStale(gen, callId)) {
+              this.sendSignal(peerId, { type: 'call:hangup', callId });
               this.finishCall(this.snapshot.durationSec > 0 ? 'completed' : 'missed', 'Connection lost');
             }
-          }, 12000);
+          }, 18000);
         }
       } else if (state === 'failed') {
         const msg =
@@ -261,7 +291,10 @@ class CoveWebRtcManager {
     peerName: string;
     kind: 'audio' | 'video';
   }): Promise<void> {
-    if (this.snapshot.phase !== 'idle') return;
+    if (this.snapshot.phase !== 'idle') {
+      this.setMinimized(false);
+      return;
+    }
     if (relayClient.connectionState !== 'connected') {
       throw new Error('Offline — wait for server connection before calling.');
     }
@@ -270,6 +303,7 @@ class CoveWebRtcManager {
     const callId = await generateId('call');
     this.clearAllTimers();
     this.pendingCandidates = [];
+    this.iceRestartAttempted = false;
     this.callStartedAt = Date.now();
     this.emit({
       phase: 'calling',
@@ -280,6 +314,8 @@ class CoveWebRtcManager {
       direction: 'outgoing',
       muted: false,
       cameraOff: params.kind === 'audio',
+      speakerOn: params.kind === 'video',
+      minimized: false,
       durationSec: 0,
       statusNote: 'Starting...',
       error: null,
@@ -317,21 +353,49 @@ class CoveWebRtcManager {
     }
   }
 
-  /**
-   * Handles ONLY already-decrypted & ECDSA-verified signals bound to the paired peer.
-   */
   async handleIncomingSignal(fromDeviceId: string, peerName: string, signal: SignalPayload): Promise<void> {
     if (signal.type === 'call:offer') {
-      if (this.snapshot.phase !== 'idle') {
+      // Handle ICE restart offer for active call with same callId
+      if (
+        this.snapshot.phase === 'connected' &&
+        this.snapshot.callId === signal.callId &&
+        this.snapshot.peerId === fromDeviceId &&
+        this.pc
+      ) {
+        try {
+          await this.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+          await this.sendSignal(fromDeviceId, {
+            type: 'call:answer',
+            callId: signal.callId,
+            sdp: { type: answer.type ?? 'answer', sdp: answer.sdp ?? '' },
+          });
+        } catch {}
+        return;
+      }
+
+      // 2.3 Deterministic glare tie-break when both phones call simultaneously
+      if (this.snapshot.phase === 'calling' && this.snapshot.peerId === fromDeviceId) {
+        const myProfile = await loadProfile();
+        if (myProfile.deviceId < fromDeviceId) {
+          // Lower deviceId keeps its outgoing offer; ignore incoming glare
+          return;
+        }
+        // Higher deviceId yields its outgoing attempt and accepts peer's offer
+        await this.cleanupMediaOnly();
+      } else if (this.snapshot.phase !== 'idle') {
         if (this.snapshot.peerId === fromDeviceId) {
           this.sendSignal(fromDeviceId, { type: 'call:busy', callId: signal.callId });
         }
         return;
       }
+
       const incomingGen = ++this.generation;
       this.clearAllTimers();
       this.pendingOffer = signal.sdp;
       this.pendingCandidates = [];
+      this.iceRestartAttempted = false;
       this.callStartedAt = Date.now();
       this.emit({
         phase: 'ringing',
@@ -342,12 +406,19 @@ class CoveWebRtcManager {
         direction: 'incoming',
         muted: false,
         cameraOff: signal.callType === 'audio',
+        speakerOn: signal.callType === 'video',
+        minimized: false,
         durationSec: 0,
         statusNote: null,
         error: null,
       });
+
+      startRingVibration();
+      showIncomingCallNotification(signal.callId, signal.callType).catch(() => {});
+
       this.ringTimeout = setTimeout(() => {
         if (!this.isStale(incomingGen, signal.callId) && this.snapshot.phase === 'ringing') {
+          showMissedCallNotification(signal.callType).catch(() => {});
           this.finishCall('missed', 'Missed call');
         }
       }, 45000);
@@ -355,7 +426,6 @@ class CoveWebRtcManager {
       return;
     }
 
-    // Strict peerId + callId binding on all non-offer signals
     if (signal.callId !== this.snapshot.callId || fromDeviceId !== this.snapshot.peerId) return;
 
     if (signal.type === 'call:ringing' && this.snapshot.direction === 'outgoing') {
@@ -366,13 +436,16 @@ class CoveWebRtcManager {
     if (
       signal.type === 'call:answer' &&
       this.pc &&
-      this.snapshot.direction === 'outgoing' &&
-      (this.snapshot.phase === 'calling' || this.snapshot.phase === 'ringing')
+      (this.snapshot.phase === 'calling' ||
+        this.snapshot.phase === 'ringing' ||
+        (this.snapshot.phase === 'connected' && this.iceRestartAttempted))
     ) {
       try {
         await this.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
         await this.flushCandidates();
-        this.emit({ phase: 'connecting', statusNote: 'Connecting media...' });
+        if (this.snapshot.phase !== 'connected') {
+          this.emit({ phase: 'connecting', statusNote: 'Connecting media...' });
+        }
       } catch {
         this.sendSignal(fromDeviceId, { type: 'call:hangup', callId: signal.callId });
         await this.finishCall('missed', 'Failed to negotiate media');
@@ -397,7 +470,15 @@ class CoveWebRtcManager {
     }
 
     if (signal.type === 'call:hangup') {
-      await this.finishCall(this.snapshot.durationSec > 0 ? 'completed' : 'missed', 'Call ended');
+      const wasUnansweredIncoming =
+        this.snapshot.direction === 'incoming' && this.snapshot.durationSec === 0;
+      if (wasUnansweredIncoming) {
+        showMissedCallNotification(this.snapshot.kind).catch(() => {});
+      }
+      await this.finishCall(
+        this.snapshot.durationSec > 0 ? 'completed' : 'missed',
+        wasUnansweredIncoming ? 'Missed call' : 'Call ended',
+      );
     }
   }
 
@@ -405,10 +486,13 @@ class CoveWebRtcManager {
     const { peerId, callId, kind } = this.snapshot;
     if (!peerId || !callId || !this.pendingOffer) return;
 
+    stopRingVibration();
+    dismissIncomingCallNotification().catch(() => {});
+
     const gen = this.generation;
     const offer = this.pendingOffer;
     this.pendingOffer = null;
-    this.emit({ phase: 'connecting', statusNote: 'Connecting...' });
+    this.emit({ phase: 'connecting', minimized: false, statusNote: 'Connecting...' });
 
     try {
       const stream = await this.openLocalMedia(kind, gen, callId);
@@ -450,7 +534,9 @@ class CoveWebRtcManager {
         ? 'declined'
         : durationSec > 0
           ? 'completed'
-          : 'outgoing';
+          : direction === 'incoming'
+            ? 'missed'
+            : 'outgoing';
     await this.finishCall(status);
   }
 
@@ -494,14 +580,8 @@ class CoveWebRtcManager {
     }, 1000);
   }
 
-  private async finishCall(
-    status: 'completed' | 'missed' | 'declined' | 'outgoing',
-    errorMsg?: string,
-  ): Promise<void> {
-    const { callId, peerId, peerName, kind, direction, durationSec } = this.snapshot;
-    this.generation += 1;
+  private async cleanupMediaOnly(): Promise<void> {
     this.clearAllTimers();
-
     this.localStream?.getTracks().forEach((t) => t.stop());
     this.localStream = null;
     this.remoteStream = null;
@@ -511,6 +591,17 @@ class CoveWebRtcManager {
     this.pc = null;
     this.pendingOffer = null;
     this.pendingCandidates = [];
+  }
+
+  private async finishCall(
+    status: 'completed' | 'missed' | 'declined' | 'outgoing',
+    errorMsg?: string,
+  ): Promise<void> {
+    const { callId, peerId, peerName, kind, direction, durationSec } = this.snapshot;
+    this.generation += 1;
+    stopRingVibration();
+    dismissIncomingCallNotification().catch(() => {});
+    await this.cleanupMediaOnly();
 
     if (callId && peerId) {
       await saveCall({
@@ -530,6 +621,7 @@ class CoveWebRtcManager {
         phase: 'ended',
         localStream: null,
         remoteStream: null,
+        minimized: false,
         error: errorMsg,
         statusNote: null,
       });

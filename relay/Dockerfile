@@ -4,7 +4,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
 
-COPY server.js storage.js validators.js rate_limit.js ./
+COPY server.js storage.js validators.js rate_limit.js push.js ./
 
 RUN mkdir -p /app/data/blobs && chown -R node:node /app
 USER node

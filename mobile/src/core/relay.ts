@@ -285,6 +285,20 @@ export class CoveRelayClient {
     }
   }
 
+  async registerPushToken(token: string | null): Promise<void> {
+    await this.request('/api/devices/push-token', {
+      method: 'POST',
+      body: JSON.stringify({ token: token ?? '' }),
+    });
+  }
+
+  async updatePresencePrivacy(showLastSeen: boolean): Promise<void> {
+    await this.request('/api/devices/presence-privacy', {
+      method: 'POST',
+      body: JSON.stringify({ showLastSeen }),
+    });
+  }
+
   async uploadMediaBlob(blobId: string, fileUri: string, recipientDeviceId: string): Promise<void> {
     const res = await FileSystem.uploadAsync(this.mediaBlobUrl(blobId), fileUri, {
       httpMethod: 'PUT',

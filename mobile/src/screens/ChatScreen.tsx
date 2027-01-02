@@ -98,6 +98,7 @@ export function ChatScreen({
     screenshotProtection: true,
     readReceipts: true,
     typingIndicator: true,
+    showLastSeen: true,
   });
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -118,6 +119,7 @@ export function ChatScreen({
     screenshotProtection: true,
     readReceipts: true,
     typingIndicator: true,
+    showLastSeen: true,
   });
   const [peer, setPeer] = useState<PairedPeer | null>(null);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
@@ -136,6 +138,7 @@ export function ChatScreen({
   const [voiceSec, setVoiceSec] = useState(0);
   const [relayState, setRelayState] = useState<RelayConnectionState>(relayClient.connectionState);
   const [peerOnline, setPeerOnline] = useState(false);
+  const [peerLastSeen, setPeerLastSeen] = useState<number | null>(null);
   const [peerTyping, setPeerTyping] = useState(false);
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
@@ -208,6 +211,7 @@ export function ChatScreen({
     setPeer(primaryPeer);
     onPeerChanged?.(primaryPeer);
     if (primaryPeer) {
+      setPeerLastSeen(primaryPeer.lastSeenAt ?? null);
       const page = await listMessagesPage(primaryPeer.deviceId, { limit: 80 });
       const grew = page.items.length > msgCountRef.current;
       msgCountRef.current = page.items.length;
@@ -289,8 +293,12 @@ export function ChatScreen({
           setPeerTyping(false);
         }
       },
-      onPresence: (deviceId, online) => {
-        if (peerRef.current && deviceId === peerRef.current.deviceId) setPeerOnline(online);
+      onPresence: (deviceId, online, lastSeenAt) => {
+        if (peerRef.current && deviceId === peerRef.current.deviceId) {
+          setPeerOnline(online);
+          if (typeof lastSeenAt === 'number') setPeerLastSeen(lastSeenAt);
+          else if (online) setPeerLastSeen(null);
+        }
       },
       onTyping: (fromDeviceId, isTyping) => {
         if (peerRef.current && fromDeviceId === peerRef.current.deviceId) {
@@ -851,17 +859,27 @@ export function ChatScreen({
         ? colors.warning
         : colors.textMuted;
 
+  const formatLastSeen = (ts: number | null): string => {
+    if (!ts) return 'Offline';
+    const d = new Date(ts);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return sameDay ? `Last seen ${time}` : `Last seen ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
+  };
+
   const subtitleText = peerTyping
     ? 'Typing...'
     : peer
       ? peerOnline
         ? 'Online · Encrypted'
-        : relayState === 'connected'
-          ? 'Encrypted · Connected'
-          : 'Offline'
+        : relayState === 'connecting'
+          ? 'Connecting to server…'
+          : relayState === 'connected'
+            ? formatLastSeen(peerLastSeen)
+            : 'Offline · Saved locally'
       : relayState === 'connected'
         ? 'Ready to pair'
-        : 'Connecting...';
+        : 'Connecting to server…';
 
   return (
     <KeyboardAvoidingView

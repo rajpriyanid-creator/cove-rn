@@ -55,6 +55,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     screenshotProtection: true,
     readReceipts: true,
     typingIndicator: true,
+    showLastSeen: true,
   });
   const [secStatus, setSecStatus] = useState<StorageSecurityStatus | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
@@ -138,6 +139,9 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
       } else {
         await ScreenCapture.allowScreenCaptureAsync();
       }
+    }
+    if (key === 'showLastSeen') {
+      await relayClient.updatePresencePrivacy(Boolean(value)).catch(() => {});
     }
   };
 
@@ -326,6 +330,21 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               onValueChange={(v) => handleToggle('typingIndicator', v)}
               trackColor={{ false: colors.border, true: colors.borderStrong }}
               thumbColor={settings.typingIndicator ? colors.accent : colors.textSecondary}
+            />
+          </View>
+
+          <View style={styles.divider} />
+
+          <View style={styles.toggleRow}>
+            <View style={styles.toggleText}>
+              <Text style={styles.toggleTitle}>Last seen</Text>
+              <Text style={styles.toggleSub}>Show your contact when you were last online.</Text>
+            </View>
+            <Switch
+              value={settings.showLastSeen}
+              onValueChange={(v) => handleToggle('showLastSeen', v)}
+              trackColor={{ false: colors.border, true: colors.borderStrong }}
+              thumbColor={settings.showLastSeen ? colors.accent : colors.textSecondary}
             />
           </View>
         </View>

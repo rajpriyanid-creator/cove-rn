@@ -15,12 +15,6 @@ import * as SQLite from 'expo-sqlite';
 import { deleteVaultFile } from './media';
 
 export const DEFAULT_SERVER_URL = 'https://cove-rn.onrender.com';
-export const DEFAULT_TURN_URLS = [
-  'turn:global.relay.metered.ca:80',
-  'turn:global.relay.metered.ca:80?transport=tcp',
-  'turn:global.relay.metered.ca:443',
-  'turns:global.relay.metered.ca:443?transport=tcp',
-];
 
 export type MediaKind = 'photo' | 'video' | 'audio';
 export type MediaDirection = 'sent' | 'received' | 'local';
@@ -111,6 +105,7 @@ export interface AppSettings {
   screenshotProtection: boolean;
   readReceipts: boolean;
   typingIndicator: boolean;
+  showLastSeen: boolean;
 }
 
 export interface StorageSecurityStatus {
@@ -128,6 +123,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   screenshotProtection: true,
   readReceipts: true,
   typingIndicator: true,
+  showLastSeen: true,
 };
 
 const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
@@ -142,8 +138,6 @@ const SECURE_KEYS = {
   serverUrl: 'cove_server_url',
   fingerprint: 'cove_fingerprint',
   registrationSecret: 'cove_registration_secret',
-  turnUsername: 'cove_turn_username',
-  turnCredential: 'cove_turn_credential',
 } as const;
 
 const CURRENT_SCHEMA_VERSION = 2;
@@ -154,7 +148,6 @@ let cachedCipherActive = false;
 
 let cachedProfile: LocalProfile | null = null;
 let cachedSettings: AppSettings | null = null;
-let cachedTurn: { username: string; credential: string } | null = null;
 let cachedRegSecret: string | null = null;
 let cachedDbKeyExists: boolean | null = null;
 
@@ -441,9 +434,6 @@ export async function saveProfileField(
     if (field === 'serverUrl') cachedProfile = { ...cachedProfile, serverUrl: value };
     if (field === 'fingerprint') cachedProfile = { ...cachedProfile, fingerprint: value };
   }
-  if (field === 'turnUsername' || field === 'turnCredential') {
-    cachedTurn = null;
-  }
   if (field === 'registrationSecret') {
     cachedRegSecret = value.trim();
   }
@@ -454,27 +444,6 @@ export async function loadRegistrationSecret(): Promise<string> {
   const raw = await SecureStore.getItemAsync(SECURE_KEYS.registrationSecret, SECURE_STORE_OPTIONS);
   cachedRegSecret = (raw ?? '').trim();
   return cachedRegSecret;
-}
-
-export async function loadTurnCredentials(): Promise<{ username: string; credential: string }> {
-  if (cachedTurn) return cachedTurn;
-  const [username, credential] = await Promise.all([
-    SecureStore.getItemAsync(SECURE_KEYS.turnUsername, SECURE_STORE_OPTIONS),
-    SecureStore.getItemAsync(SECURE_KEYS.turnCredential, SECURE_STORE_OPTIONS),
-  ]);
-  cachedTurn = {
-    username: (username ?? '').trim(),
-    credential: (credential ?? '').trim(),
-  };
-  return cachedTurn;
-}
-
-export async function saveTurnCredentials(username: string, credential: string): Promise<void> {
-  await Promise.all([
-    saveProfileField('turnUsername', username.trim()),
-    saveProfileField('turnCredential', credential.trim()),
-  ]);
-  cachedTurn = { username: username.trim(), credential: credential.trim() };
 }
 
 export async function loadSettings(): Promise<AppSettings> {
@@ -488,6 +457,7 @@ export async function loadSettings(): Promise<AppSettings> {
     if (row.key === 'screenshotProtection') merged.screenshotProtection = row.value === 'true';
     if (row.key === 'readReceipts') merged.readReceipts = row.value === 'true';
     if (row.key === 'typingIndicator') merged.typingIndicator = row.value === 'true';
+    if (row.key === 'showLastSeen') merged.showLastSeen = row.value === 'true';
   }
   cachedSettings = merged;
   return merged;

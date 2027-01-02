@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test_relay.mjs test_crypto_edge_cases.mjs"
+    "test": "node --test test_relay.mjs test_crypto_edge_cases.mjs test_phase2_relay.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",

@@ -26,6 +26,11 @@ import {
 } from 'lucide-react-native';
 import { CallOverlayHost } from './src/components/CallOverlay';
 import { wipeViewCache } from './src/core/media';
+import {
+  configureNotifications,
+  showNewMessageNotification,
+  subscribeNotificationResponses,
+} from './src/core/notifications';
 import { relayClient } from './src/core/relay';
 import {
   decryptIncomingCallSignal,
@@ -37,6 +42,7 @@ import {
   resetSessionCryptoCaches,
   sendEncryptedCallSignal,
   syncPendingEnvelopes,
+  syncPushTokenToRelay,
 } from './src/core/session';
 import { clearPeers, getPrimaryPeer, loadProfile, loadSettings, PairedPeer } from './src/core/storage';
 import { webrtcCallManager } from './src/core/webrtc';
@@ -167,6 +173,7 @@ function CoveNavigator() {
   }, []);
 
   useEffect(() => {
+    configureNotifications().catch(() => {});
     webrtcCallManager.setSignalSender(sendEncryptedCallSignal);
     wipeViewCache().catch(() => {});
     migratePlaintextVaultFiles().then((changed) => {
@@ -214,6 +221,7 @@ function CoveNavigator() {
     const unsubRelay = relayClient.subscribe({
       onStateChange: (state) => {
         if (state === 'connected') {
+          syncPushTokenToRelay().catch(() => {});
           syncPendingEnvelopes().then((res) => {
             if (res.chatChanged) setChatRefresh((n) => n + 1);
             if (res.vaultChanged) setVaultRefresh((n) => n + 1);
@@ -258,9 +266,13 @@ function CoveNavigator() {
         const res = await processIncomingEnvelope(envelope).catch(() => ({
           chatChanged: false,
           vaultChanged: false,
+          msg: undefined,
         }));
         if (res.chatChanged) setChatRefresh((n) => n + 1);
         if (res.vaultChanged) setVaultRefresh((n) => n + 1);
+        if (res.msg && AppState.currentState !== 'active') {
+          showNewMessageNotification().catch(() => {});
+        }
       },
       onCallSignal: async (fromDeviceId, envelope) => {
         const verified = await decryptIncomingCallSignal(fromDeviceId, envelope);
@@ -269,9 +281,19 @@ function CoveNavigator() {
       },
     });
 
+    const unsubNotif = subscribeNotificationResponses({
+      onAnswerCall: () => {
+        webrtcCallManager.acceptIncomingCall().catch(() => {});
+      },
+      onDeclineCall: () => {
+        webrtcCallManager.declineOrHangup().catch(() => {});
+      },
+    });
+
     return () => {
       appStateSub.remove();
       unsubRelay();
+      unsubNotif();
     };
   }, []);
 
@@ -362,12 +384,15 @@ const styles = StyleSheet.create({
   iconBox: {
     width: 48,
     height: 30,
-    borderRadius: radius.full,
+    borderRadius: 15,
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
   },
   iconBoxActive: {
     backgroundColor: colors.cardElevated,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
   },
   tabLabel: {
     fontSize: 10,

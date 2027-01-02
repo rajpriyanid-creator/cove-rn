@@ -10,7 +10,7 @@ import {
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import * as Haptics from 'expo-haptics';
-import { Check, CheckCheck, CornerUpLeft, ImageOff, Play, RotateCw, Star } from 'lucide-react-native';
+import { Check, CheckCheck, Clock, CornerUpLeft, ImageOff, Play, RotateCw, Star } from 'lucide-react-native';
 import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import { StoredMessage } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
@@ -246,17 +246,12 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
                     size={12}
                     color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
                   />
+                ) : item.status === 'sent' ? (
+                  <Check size={12} color={colors.textSecondary} />
+                ) : item.status === 'pending' ? (
+                  <Clock size={11} color={colors.textMuted} />
                 ) : (
-                  <Check
-                    size={12}
-                    color={
-                      item.status === 'sent'
-                        ? colors.textSecondary
-                        : item.status === 'failed'
-                          ? colors.danger
-                          : colors.textMuted
-                    }
-                  />
+                  <Check size={12} color={colors.danger} />
                 ))}
             </View>
           </Pressable>
