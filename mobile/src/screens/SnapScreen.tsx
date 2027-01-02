@@ -10,13 +10,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   AppState,
   Image,
   Linking,
   Pressable,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
@@ -41,13 +41,14 @@ import {
   Send,
   Square,
 } from 'lucide-react-native';
+import { coveAlert } from '../components/CoveDialog';
 import { compressPhotoForSend, persistMediaToVault } from '../core/media';
 import { generateId, saveMediaItem } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
 
 interface SnapScreenProps {
   onSavedToVault?: () => void;
-  onSendToChat?: (uri: string, kind: 'photo' | 'video', isMoment?: boolean) => void;
+  onSendToChat?: (uri: string, kind: 'photo' | 'video', isMoment?: boolean, caption?: string) => void;
 }
 
 function RecordedVideoPreview({ uri, active }: { uri: string; active: boolean }) {
@@ -88,6 +89,8 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
   const [camReady, setCamReady] = useState(false);
   const [mountError, setMountError] = useState<string | null>(null);
   const [isMoment, setIsMoment] = useState(false);
+  const [hdMode, setHdMode] = useState(false);
+  const [caption, setCaption] = useState('');
   const [captured, setCaptured] = useState<{ uri: string; kind: 'photo' | 'video' } | null>(null);
 
   const cameraActive = isFocused && appActive;
@@ -190,6 +193,8 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
         const photo = await cameraRef.current.takePictureAsync({ quality: 0.78 });
         if (photo?.uri && isFocusedRef.current) {
           setIsMoment(false);
+          setHdMode(false);
+          setCaption('');
           setCaptured({ uri: photo.uri, kind: 'photo' });
         }
         return;
@@ -204,7 +209,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       if (!micPerm?.granted) {
         const req = await requestMicPerm();
         if (!req.granted) {
-          Alert.alert('Microphone needed', 'Allow microphone access to record video with audio.');
+          coveAlert('Microphone needed', 'Allow microphone access to record video with audio.');
           return;
         }
       }
@@ -215,11 +220,12 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       // Do not open preview if user navigated away or backgrounded while recording
       if (video?.uri && isFocusedRef.current && AppState.currentState === 'active') {
         setIsMoment(false);
+        setCaption('');
         setCaptured({ uri: video.uri, kind: 'video' });
       }
     } catch (err) {
       setIsRecording(false);
-      Alert.alert('Camera error', err instanceof Error ? err.message : 'Capture failed.');
+      coveAlert('Camera error', err instanceof Error ? err.message : 'Capture failed.');
     } finally {
       captureBusyRef.current = false;
     }
@@ -230,7 +236,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
     const id = await generateId('media');
     const mimeType = captured.kind === 'photo' ? 'image/jpeg' : 'video/mp4';
     const sourceUri =
-      captured.kind === 'photo' ? await compressPhotoForSend(captured.uri) : captured.uri;
+      captured.kind === 'photo' ? await compressPhotoForSend(captured.uri, hdMode) : captured.uri;
     const stored = await persistMediaToVault(sourceUri, id, captured.kind, mimeType);
     const now = Date.now();
     await saveMediaItem({
@@ -258,10 +264,11 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       if (!res) return;
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       setCaptured(null);
+      setCaption('');
       onSavedToVault?.();
-      Alert.alert('Saved', 'Added to your Vault.');
+      coveAlert('Saved', 'Added to your Vault.');
     } catch (err) {
-      Alert.alert('Save failed', err instanceof Error ? err.message : 'Could not save capture.');
+      coveAlert('Save failed', err instanceof Error ? err.message : 'Could not save capture.');
     } finally {
       busyRef.current = false;
     }
@@ -274,10 +281,12 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       const res = await persistCapture(false, 'sent', isMoment);
       if (!res) return;
       const sendMoment = isMoment;
+      const sendCaption = caption.trim();
       setCaptured(null);
-      onSendToChat?.(res.uri, res.kind, sendMoment);
+      setCaption('');
+      onSendToChat?.(res.uri, res.kind, sendMoment, sendCaption || undefined);
     } catch (err) {
-      Alert.alert('Send failed', err instanceof Error ? err.message : 'Could not prepare capture.');
+      coveAlert('Send failed', err instanceof Error ? err.message : 'Could not prepare capture.');
     } finally {
       busyRef.current = false;
     }
@@ -314,6 +323,17 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
             <Clock size={13} color={isMoment ? colors.accentText : colors.textPrimary} />
             <Text style={[styles.momentText, isMoment && styles.momentTextActive]}>24h moment</Text>
           </Pressable>
+          {captured.kind === 'photo' && (
+            <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setHdMode((v) => !v);
+              }}
+              style={[styles.momentChip, hdMode && styles.momentChipActive]}
+            >
+              <Text style={[styles.momentText, hdMode && styles.momentTextActive]}>HD</Text>
+            </Pressable>
+          )}
         </View>
 
         {isMoment && (
@@ -323,6 +343,17 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
             </Text>
           </View>
         )}
+
+        <View style={styles.previewCaptionWrap}>
+          <TextInput
+            value={caption}
+            onChangeText={setCaption}
+            placeholder="Add a caption..."
+            placeholderTextColor={colors.textMuted}
+            style={styles.previewCaptionInput}
+            maxLength={300}
+          />
+        </View>
 
         <View style={[styles.previewActions, { paddingBottom: spacing.xl }]}>
           <Pressable
@@ -371,6 +402,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
           {!camReady && (
             <View style={styles.cameraPaused}>
               <ActivityIndicator size="small" color={colors.accent} />
+              <Text style={styles.cameraLoaderLabel}>Starting camera…</Text>
             </View>
           )}
         </>
@@ -465,6 +497,27 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgPrimary,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: spacing.sm,
+  },
+  cameraLoaderLabel: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    fontWeight: '600',
+  },
+  previewCaptionWrap: {
+    backgroundColor: colors.bgSecondary,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+  },
+  previewCaptionInput: {
+    minHeight: 42,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.full,
+    paddingHorizontal: spacing.lg,
+    color: colors.textPrimary,
+    fontSize: 14,
   },
   cameraErrorBox: {
     ...StyleSheet.absoluteFillObject,

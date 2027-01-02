@@ -1,10 +1,11 @@
 /**
- * Memoized, swipe-to-reply message bubble with:
- * - Native RNGH rightward swipe claiming gesture before Android ViewPager2
- * - Phase 2 delivery states (Clock, Check, grey CheckCheck, bright CheckCheck, red RotateCw)
- * - Phase 4 emoji reactions pill, Pin indicator, 24h Moment timer badge, highlight flash
- * - Phase 1.5 encrypted .cove thumbnail decryption + tap-to-retry failed downloads
- * - Font-scale safe (no fixed maxHeight on text rows)
+ * Borderless rounded media & swipe-to-reply message bubble (v2.1.0).
+ * - Photo & video messages render borderless with rounded corners & dark bottom-right time/ticks pill
+ * - Real aspect ratio reserved via module-level dimension cache (prevents list jumping)
+ * - Encrypted .thumb.cove thumbnails for instant photo & video previews
+ * - Upload progress & cancel button support
+ * - Tight horizontal-only swipe-to-reply (eliminates accidental replies during vertical scroll)
+ * - Tap-to-retry on decrypt/image load failure (no latched "Media removed")
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -28,14 +29,53 @@ import {
   Play,
   RotateCw,
   Star,
+  X,
 } from 'lucide-react-native';
+import { getImageDimensions } from '../core/media';
 import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import { parseReactionsMap, StoredMessage } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
 import { VoiceNoteBubble } from './VoiceNoteBubble';
 
-const REPLY_THRESHOLD = 52;
-const MAX_DRAG = 72;
+const REPLY_THRESHOLD = 68;
+const MAX_DRAG = 84;
+const MEDIA_MAX_W = 242;
+const MEDIA_MIN_W = 152;
+const MEDIA_MAX_H = 310;
+const MEDIA_MIN_H = 116;
+
+// Cache computed bubble dimensions so scrolling never causes layout jumps
+const sizeCache = new Map<string, { w: number; h: number }>();
+
+function clampMediaSize(rawW: number, rawH: number): { w: number; h: number } {
+  if (!rawW || !rawH) return { w: 224, h: 224 };
+  const ratio = rawW / rawH;
+  let w = MEDIA_MAX_W;
+  let h = w / ratio;
+  if (h > MEDIA_MAX_H) {
+    h = MEDIA_MAX_H;
+    w = h * ratio;
+  }
+  if (h < MEDIA_MIN_H) {
+    h = MEDIA_MIN_H;
+    w = Math.min(MEDIA_MAX_W, h * ratio);
+  }
+  if (w < MEDIA_MIN_W) {
+    w = MEDIA_MIN_W;
+  }
+  return { w: Math.round(w), h: Math.round(h) };
+}
+
+const DEFAULT_MEDIA_LABELS = new Set([
+  'Photo',
+  'Video',
+  'Photo Snap',
+  'Video Snap',
+  '24h Photo Snap',
+  '24h Video Snap',
+  '[Photo Snap]',
+  '[Video Snap]',
+]);
 
 export function formatMsgTime(ts: number): string {
   const d = new Date(ts);
@@ -58,6 +98,8 @@ interface SwipeableMessageBubbleProps {
   item: StoredMessage;
   highlighted?: boolean;
   showUnreadDivider?: boolean;
+  uploadProgress?: number | null;
+  onCancelUpload?: (item: StoredMessage) => void;
   onReply: (item: StoredMessage) => void;
   onOpenActions: (item: StoredMessage) => void;
   onOpenMedia: (item: StoredMessage) => void;
@@ -69,6 +111,8 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   item,
   highlighted = false,
   showUnreadDivider = false,
+  uploadProgress = null,
+  onCancelUpload,
   onReply,
   onOpenActions,
   onOpenMedia,
@@ -79,19 +123,54 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   const hasMedia = Boolean(item.mediaId);
   const isVideo = item.mediaKind === 'video';
   const isAudio = item.mediaKind === 'audio';
+  const isBorderlessMedia = (hasMedia && !isAudio) || (
+    !hasMedia &&
+    (item.mediaState === 'failed' || item.mediaState === 'expired' || item.mediaState === 'pending')
+  );
   const hasFailedDownload =
     !hasMedia &&
     (item.mediaState === 'failed' || item.mediaState === 'expired' || item.mediaState === 'pending');
 
   const [imgFailed, setImgFailed] = useState(false);
+  const [boxSize, setBoxSize] = useState<{ w: number; h: number }>(() => {
+    if (item.mediaId && sizeCache.has(item.mediaId)) return sizeCache.get(item.mediaId)!;
+    return isVideo ? { w: 232, h: 162 } : { w: 226, h: 240 };
+  });
+
+  const {
+    uri: displayUri,
+    failed: decryptFailed,
+    retry: retryDecrypt,
+  } = useDecryptedMediaUri(
+    hasMedia && !isAudio ? item.mediaId : null,
+    isVideo ? 'video' : 'photo',
+    undefined,
+    true, // preferThumb for fast list rendering
+  );
+
   useEffect(() => {
     setImgFailed(false);
-  }, [item.mediaId]);
+  }, [item.mediaId, displayUri]);
 
-  const { uri: displayUri, failed: decryptFailed } = useDecryptedMediaUri(
-    hasMedia && !isVideo && !isAudio ? item.mediaId : null,
-    'photo',
-  );
+  useEffect(() => {
+    if (!displayUri || !item.mediaId) return;
+    if (sizeCache.has(item.mediaId)) {
+      setBoxSize(sizeCache.get(item.mediaId)!);
+      return;
+    }
+    let alive = true;
+    getImageDimensions(displayUri).then((dims) => {
+      if (!alive || !dims) return;
+      const clamped = clampMediaSize(dims.width, dims.height);
+      sizeCache.set(item.mediaId!, clamped);
+      setBoxSize(clamped);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [displayUri, item.mediaId]);
+
+  const showCaption = isBorderlessMedia && item.text && !DEFAULT_MEDIA_LABELS.has(item.text.trim());
 
   const reactionSummary = useMemo(() => {
     const map = parseReactionsMap(item.reactionsJson);
@@ -109,12 +188,16 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
     () =>
       Gesture.Pan()
         .runOnJS(true)
-        .activeOffsetX([10, 999])
-        .failOffsetY([-12, 12])
+        .activeOffsetX([24, 999])
+        .failOffsetY([-10, 10])
         .onUpdate((e) => {
+          if (e.translationX <= 0) {
+            tx.setValue(0);
+            return;
+          }
           const raw = Math.max(0, e.translationX);
           const clamped =
-            raw <= REPLY_THRESHOLD ? raw : REPLY_THRESHOLD + (raw - REPLY_THRESHOLD) * 0.28;
+            raw <= REPLY_THRESHOLD ? raw : REPLY_THRESHOLD + (raw - REPLY_THRESHOLD) * 0.22;
           tx.setValue(Math.min(MAX_DRAG, clamped));
           if (raw >= REPLY_THRESHOLD && !triggeredRef.current) {
             triggeredRef.current = true;
@@ -124,7 +207,9 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
           }
         })
         .onEnd((e) => {
-          const shouldReply = e.translationX >= REPLY_THRESHOLD;
+          const clearlyHorizontal =
+            e.translationX >= REPLY_THRESHOLD &&
+            Math.abs(e.translationX) > Math.abs(e.translationY) * 1.4;
           triggeredRef.current = false;
           Animated.spring(tx, {
             toValue: 0,
@@ -132,7 +217,7 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
             speed: 28,
             bounciness: 4,
           }).start();
-          if (shouldReply) onReply(item);
+          if (clearlyHorizontal) onReply(item);
         })
         .onFinalize(() => {
           if (triggeredRef.current) triggeredRef.current = false;
@@ -147,8 +232,8 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   );
 
   const iconOpacity = tx.interpolate({
-    inputRange: [0, 18, REPLY_THRESHOLD],
-    outputRange: [0, 0.4, 1],
+    inputRange: [0, 24, REPLY_THRESHOLD],
+    outputRange: [0, 0.35, 1],
     extrapolate: 'clamp',
   });
   const iconScale = tx.interpolate({
@@ -156,6 +241,45 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
     outputRange: [0.65, 1.05],
     extrapolate: 'clamp',
   });
+
+  const renderStatusTicks = (overlay = false) => {
+    const dim = overlay ? 'rgba(255,255,255,0.82)' : colors.textSecondary;
+    const bright = overlay ? '#FFFFFF' : colors.textPrimary;
+    if (!isSent) return null;
+    if (item.status === 'read' || item.status === 'delivered') {
+      return <CheckCheck size={12} color={item.status === 'read' ? bright : dim} />;
+    }
+    if (item.status === 'sent') return <Check size={12} color={dim} />;
+    if (item.status === 'pending') return <Clock size={11} color={dim} />;
+    return <Check size={12} color={colors.danger} />;
+  };
+
+  const renderMetaContent = (overlay = false) => (
+    <>
+      {item.pinned && <Pin size={10} color={overlay ? '#FFFFFF' : colors.textPrimary} />}
+      {item.starred && <Star size={10} color={colors.warning} fill={colors.warning} />}
+      {item.editedAt != null && (
+        <Text style={[styles.editedTag, overlay && styles.overlayMetaText]}>edited</Text>
+      )}
+      {isSent && (item.status === 'failed' || item.status === 'pending') && (
+        <Pressable onPress={() => onRetry(item)} hitSlop={10} style={styles.retryBtn}>
+          <RotateCw
+            size={12}
+            color={item.status === 'failed' ? colors.danger : overlay ? '#FFFFFF' : colors.textMuted}
+          />
+        </Pressable>
+      )}
+      <Text style={[styles.msgTime, overlay && styles.overlayTimeText]}>
+        {formatMsgTime(item.createdAt)}
+      </Text>
+      {renderStatusTicks(overlay)}
+    </>
+  );
+
+  const handleRetryTap = () => {
+    setImgFailed(false);
+    retryDecrypt();
+  };
 
   return (
     <View>
@@ -186,135 +310,201 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
               { transform: [{ translateX: tx }] },
             ]}
           >
-            <View style={styles.bubbleColumn}>
-              <Pressable
-                onLongPress={() => {
-                  Haptics.selectionAsync().catch(() => {});
-                  onOpenActions(item);
-                }}
-                delayLongPress={240}
-                style={[
-                  styles.bubble,
-                  isSent ? styles.bubbleSent : styles.bubbleReceived,
-                  (hasMedia || hasFailedDownload) && styles.mediaBubble,
-                  highlighted && styles.bubbleHighlighted,
-                ]}
-              >
-                {item.isMoment && item.expiresAt ? (
-                  <View style={styles.momentBadge}>
-                    <Clock size={10} color={colors.warning} />
-                    <Text style={styles.momentBadgeText}>
-                      24h moment · {formatMomentLeft(item.expiresAt)}
-                    </Text>
-                  </View>
-                ) : null}
+            <View style={[styles.bubbleColumn, isBorderlessMedia && styles.mediaColumn]}>
+              {isBorderlessMedia ? (
+                <View style={[styles.borderlessWrap, highlighted && styles.mediaHighlighted]}>
+                  {item.replyPreview && (
+                    <View style={styles.mediaReplyPill}>
+                      <Text style={styles.replyQuoteText} numberOfLines={2}>
+                        {item.replyPreview}
+                      </Text>
+                    </View>
+                  )}
 
-                {item.replyPreview && (
-                  <View style={styles.replyQuote}>
-                    <Text style={styles.replyQuoteText} numberOfLines={2}>
-                      {item.replyPreview}
-                    </Text>
-                  </View>
-                )}
-
-                {hasFailedDownload ? (
-                  <Pressable
-                    onPress={() => {
-                      if (item.mediaState === 'failed' && onRetryDownload) onRetryDownload(item);
-                    }}
-                    style={styles.missingBox}
-                  >
-                    {item.mediaState === 'pending' ? (
-                      <>
-                        <ActivityIndicator size="small" color={colors.textPrimary} />
-                        <Text style={styles.videoLabel}>Downloading...</Text>
-                      </>
-                    ) : item.mediaState === 'expired' ? (
-                      <>
-                        <ImageOff size={20} color={colors.textSecondary} />
-                        <Text style={styles.videoLabel}>Media expired</Text>
-                      </>
-                    ) : (
-                      <>
-                        <RotateCw size={20} color={colors.textPrimary} />
-                        <Text style={styles.videoLabel}>Tap to retry download</Text>
-                      </>
-                    )}
-                  </Pressable>
-                ) : hasMedia && item.mediaId ? (
-                  isAudio ? (
-                    <VoiceNoteBubble uri={item.mediaId} label={item.text} />
-                  ) : (
+                  {hasFailedDownload ? (
                     <Pressable
-                      onPress={() => !imgFailed && !decryptFailed && onOpenMedia(item)}
+                      onPress={() => {
+                        if (item.mediaState === 'failed' && onRetryDownload) onRetryDownload(item);
+                      }}
                       onLongPress={() => {
                         Haptics.selectionAsync().catch(() => {});
                         onOpenActions(item);
                       }}
-                      delayLongPress={240}
-                      style={styles.mediaPreviewBox}
+                      delayLongPress={260}
+                      style={[styles.mediaSurface, styles.missingBox]}
                     >
-                      {isVideo ? (
-                        <View style={styles.videoTile}>
-                          <View style={styles.playCircle}>
-                            <Play size={22} color={colors.accentText} fill={colors.accentText} />
-                          </View>
-                          <Text style={styles.videoLabel}>Tap to play video</Text>
+                      {item.mediaState === 'pending' ? (
+                        <>
+                          <ActivityIndicator size="small" color={colors.textPrimary} />
+                          <Text style={styles.videoLabel}>Downloading...</Text>
+                        </>
+                      ) : item.mediaState === 'expired' ? (
+                        <>
+                          <ImageOff size={20} color={colors.textSecondary} />
+                          <Text style={styles.videoLabel}>Media expired</Text>
+                        </>
+                      ) : (
+                        <>
+                          <RotateCw size={20} color={colors.textPrimary} />
+                          <Text style={styles.videoLabel}>Tap to retry download</Text>
+                        </>
+                      )}
+                      <View style={styles.timeOverlayPill}>{renderMetaContent(true)}</View>
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      onPress={() => {
+                        if (imgFailed || decryptFailed) {
+                          handleRetryTap();
+                          return;
+                        }
+                        onOpenMedia(item);
+                      }}
+                      onLongPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        onOpenActions(item);
+                      }}
+                      delayLongPress={260}
+                      style={[
+                        styles.mediaSurface,
+                        { width: boxSize.w, height: boxSize.h },
+                      ]}
+                    >
+                      {imgFailed || (decryptFailed && !isVideo) ? (
+                        <View style={styles.fallbackFill}>
+                          <RotateCw size={20} color={colors.textPrimary} />
+                          <Text style={styles.videoLabel}>Tap to retry</Text>
                         </View>
-                      ) : imgFailed || decryptFailed ? (
-                        <View style={styles.missingBox}>
-                          <ImageOff size={22} color={colors.textSecondary} />
-                          <Text style={styles.videoLabel}>Media removed</Text>
-                        </View>
-                      ) : !displayUri ? (
-                        <View style={styles.missingBox}>
+                      ) : !displayUri && !isVideo ? (
+                        <View style={styles.fallbackFill}>
                           <ActivityIndicator size="small" color={colors.textSecondary} />
                         </View>
+                      ) : isVideo ? (
+                        <>
+                          {displayUri && !imgFailed ? (
+                            <Image
+                              source={{ uri: displayUri }}
+                              style={StyleSheet.absoluteFill}
+                              resizeMode="cover"
+                              fadeDuration={0}
+                              onError={() => setImgFailed(true)}
+                            />
+                          ) : (
+                            <View style={styles.videoFallbackBg} />
+                          )}
+                          <View style={styles.videoCenterOverlay}>
+                            <View style={styles.playCircle}>
+                              <Play size={22} color={colors.accentText} fill={colors.accentText} />
+                            </View>
+                          </View>
+                          <View style={styles.videoTagPill}>
+                            <Text style={styles.videoTagText}>VIDEO</Text>
+                          </View>
+                        </>
                       ) : (
                         <Image
-                          source={{ uri: displayUri }}
-                          style={styles.photoThumb}
+                          source={{ uri: displayUri! }}
+                          style={StyleSheet.absoluteFill}
                           resizeMode="cover"
                           fadeDuration={0}
                           onError={() => setImgFailed(true)}
                         />
                       )}
-                    </Pressable>
-                  )
-                ) : (
-                  <Text style={styles.msgText}>{item.text}</Text>
-                )}
 
-                <View style={styles.msgFooter}>
-                  {item.pinned && <Pin size={10} color={colors.textPrimary} />}
-                  {item.starred && (
-                    <Star size={10} color={colors.warning} fill={colors.warning} />
-                  )}
-                  {item.editedAt != null && <Text style={styles.editedTag}>edited</Text>}
-                  {isSent && (item.status === 'failed' || item.status === 'pending') && (
-                    <Pressable onPress={() => onRetry(item)} hitSlop={10} style={styles.retryBtn}>
-                      <RotateCw
-                        size={12}
-                        color={item.status === 'failed' ? colors.danger : colors.textMuted}
-                      />
+                      {item.isMoment && item.expiresAt ? (
+                        <View style={styles.momentOverlayPill}>
+                          <Clock size={10} color={colors.warning} />
+                          <Text style={styles.momentBadgeText}>
+                            {formatMomentLeft(item.expiresAt)}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      {uploadProgress !== null && uploadProgress < 1 && (
+                        <View style={styles.uploadOverlay}>
+                          <View style={styles.progressTrack}>
+                            <View
+                              style={[
+                                styles.progressFill,
+                                { width: `${Math.max(6, Math.round(uploadProgress * 100))}%` },
+                              ]}
+                            />
+                          </View>
+                          {onCancelUpload && (
+                            <Pressable
+                              onPress={() => onCancelUpload(item)}
+                              style={styles.cancelUploadBtn}
+                              hitSlop={8}
+                            >
+                              <X size={14} color="#FFFFFF" />
+                            </Pressable>
+                          )}
+                        </View>
+                      )}
+
+                      {!showCaption && (
+                        <View style={styles.timeOverlayPill}>{renderMetaContent(true)}</View>
+                      )}
                     </Pressable>
                   )}
-                  <Text style={styles.msgTime}>{formatMsgTime(item.createdAt)}</Text>
-                  {isSent &&
-                    (item.status === 'read' || item.status === 'delivered' ? (
-                      <CheckCheck
-                        size={12}
-                        color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
-                      />
-                    ) : item.status === 'sent' ? (
-                      <Check size={12} color={colors.textSecondary} />
-                    ) : item.status === 'pending' ? (
-                      <Clock size={11} color={colors.textMuted} />
-                    ) : (
-                      <Check size={12} color={colors.danger} />
-                    ))}
+
+                  {showCaption && (
+                    <Pressable
+                      onLongPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        onOpenActions(item);
+                      }}
+                      delayLongPress={260}
+                      style={[
+                        styles.captionPill,
+                        { maxWidth: boxSize.w },
+                        isSent ? styles.captionSent : styles.captionReceived,
+                      ]}
+                    >
+                      <Text style={styles.captionText}>{item.text}</Text>
+                      <View style={styles.msgFooter}>{renderMetaContent(false)}</View>
+                    </Pressable>
+                  )}
                 </View>
-              </Pressable>
+              ) : (
+                <Pressable
+                  onLongPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    onOpenActions(item);
+                  }}
+                  delayLongPress={260}
+                  style={[
+                    styles.bubble,
+                    isSent ? styles.bubbleSent : styles.bubbleReceived,
+                    highlighted && styles.bubbleHighlighted,
+                  ]}
+                >
+                  {item.isMoment && item.expiresAt ? (
+                    <View style={styles.momentBadge}>
+                      <Clock size={10} color={colors.warning} />
+                      <Text style={styles.momentBadgeText}>
+                        24h moment · {formatMomentLeft(item.expiresAt)}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {item.replyPreview && (
+                    <View style={styles.replyQuote}>
+                      <Text style={styles.replyQuoteText} numberOfLines={2}>
+                        {item.replyPreview}
+                      </Text>
+                    </View>
+                  )}
+
+                  {isAudio && item.mediaId ? (
+                    <VoiceNoteBubble uri={item.mediaId} label={item.text} />
+                  ) : (
+                    <Text style={styles.msgText}>{item.text}</Text>
+                  )}
+
+                  <View style={styles.msgFooter}>{renderMetaContent(false)}</View>
+                </Pressable>
+              )}
 
               {reactionSummary.length > 0 && (
                 <View style={[styles.reactionsRow, isSent ? styles.rowEnd : styles.rowStart]}>
@@ -377,11 +567,148 @@ const styles = StyleSheet.create({
   bubbleColumn: {
     maxWidth: '82%',
   },
+  mediaColumn: {
+    maxWidth: '78%',
+  },
   rowEnd: {
     justifyContent: 'flex-end',
   },
   rowStart: {
     justifyContent: 'flex-start',
+  },
+  borderlessWrap: {
+    gap: 4,
+    borderRadius: radius.lg,
+  },
+  mediaHighlighted: {
+    borderWidth: 2,
+    borderColor: colors.warning,
+    padding: 2,
+  },
+  mediaSurface: {
+    borderRadius: radius.lg,
+    overflow: 'hidden',
+    backgroundColor: '#121212',
+    position: 'relative',
+  },
+  mediaReplyPill: {
+    backgroundColor: 'rgba(18,18,18,0.9)',
+    borderLeftWidth: 2,
+    borderLeftColor: colors.accent,
+    borderRadius: radius.sm,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 4,
+  },
+  fallbackFill: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+    backgroundColor: '#141414',
+  },
+  videoFallbackBg: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: '#181818',
+  },
+  videoCenterOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.22)',
+  },
+  videoTagPill: {
+    position: 'absolute',
+    bottom: 8,
+    left: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radius.full,
+    backgroundColor: 'rgba(0,0,0,0.62)',
+  },
+  videoTagText: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    letterSpacing: 0.6,
+  },
+  momentOverlayPill: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.full,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.5)',
+  },
+  uploadOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+  },
+  progressTrack: {
+    flex: 1,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255,255,255,0.28)',
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    backgroundColor: '#FFFFFF',
+  },
+  cancelUploadBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  timeOverlayPill: {
+    position: 'absolute',
+    right: 8,
+    bottom: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: radius.full,
+    backgroundColor: 'rgba(0,0,0,0.62)',
+  },
+  overlayTimeText: {
+    color: '#FFFFFF',
+  },
+  overlayMetaText: {
+    color: 'rgba(255,255,255,0.85)',
+  },
+  captionPill: {
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderWidth: 1,
+  },
+  captionSent: {
+    backgroundColor: colors.cardElevated,
+    borderColor: colors.borderStrong,
+  },
+  captionReceived: {
+    backgroundColor: colors.bgSecondary,
+    borderColor: colors.border,
+  },
+  captionText: {
+    fontSize: 13.5,
+    color: colors.textPrimary,
+    lineHeight: 19,
   },
   bubble: {
     borderRadius: radius.md,
@@ -392,9 +719,6 @@ const styles = StyleSheet.create({
   bubbleHighlighted: {
     borderColor: colors.warning,
     borderWidth: 2,
-  },
-  mediaBubble: {
-    padding: 6,
   },
   bubbleSent: {
     backgroundColor: colors.cardElevated,
@@ -435,35 +759,12 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: colors.textSecondary,
   },
-  mediaPreviewBox: {
-    borderRadius: radius.sm,
-    overflow: 'hidden',
-    backgroundColor: colors.bgPrimary,
-  },
-  photoThumb: {
-    width: 215,
-    height: 245,
-    borderRadius: radius.sm,
-  },
-  videoTile: {
-    width: 215,
-    height: 162,
-    backgroundColor: colors.card,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.sm,
-  },
   missingBox: {
-    width: 190,
-    height: 110,
-    backgroundColor: colors.card,
+    width: 210,
+    height: 120,
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.xs,
-    borderRadius: radius.sm,
   },
   playCircle: {
     width: 48,
