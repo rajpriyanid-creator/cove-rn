@@ -25,7 +25,7 @@ import {
   User,
 } from 'lucide-react-native';
 import { CallOverlayHost } from './src/components/CallOverlay';
-import { wipeViewCache } from './src/core/media';
+import { cleanupOrphanedTempFiles, wipeViewCache } from './src/core/media';
 import {
   configureNotifications,
   showNewMessageNotification,
@@ -162,6 +162,7 @@ function CoveNavigator() {
     id: string;
     uri: string;
     kind: 'photo' | 'video';
+    isMoment?: boolean;
   } | null>(null);
 
   const handleSavedToVault = useCallback(() => setVaultRefresh((n) => n + 1), []);
@@ -176,6 +177,7 @@ function CoveNavigator() {
     configureNotifications().catch(() => {});
     webrtcCallManager.setSignalSender(sendEncryptedCallSignal);
     wipeViewCache().catch(() => {});
+    cleanupOrphanedTempFiles().catch(() => {});
     migratePlaintextVaultFiles().then((changed) => {
       if (changed) {
         setVaultRefresh((n) => n + 1);
@@ -316,8 +318,8 @@ function CoveNavigator() {
           {({ navigation }) => (
             <SnapScreen
               onSavedToVault={handleSavedToVault}
-              onSendToChat={(uri, kind) => {
-                setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind });
+              onSendToChat={(uri, kind, isMoment) => {
+                setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment });
                 setVaultRefresh((n) => n + 1);
                 navigation.navigate('Chat');
               }}

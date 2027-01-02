@@ -71,7 +71,7 @@ import { colors, radius, spacing } from '../theme/colors';
 
 interface ChatScreenProps {
   onOpenSnap?: () => void;
-  pendingSnap?: { id: string; uri: string; kind: 'photo' | 'video' } | null;
+  pendingSnap?: { id: string; uri: string; kind: 'photo' | 'video'; isMoment?: boolean } | null;
   onConsumePendingSnap?: () => void;
   profileVersion?: number;
   refreshToken?: number;

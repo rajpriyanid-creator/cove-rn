@@ -11,6 +11,7 @@
  */
 import * as Crypto from 'expo-crypto';
 import * as FileSystem from 'expo-file-system';
+import * as ImageManipulator from 'expo-image-manipulator';
 import * as SecureStore from 'expo-secure-store';
 import {
   base64ToBytes,
@@ -26,6 +27,7 @@ import {
 import { relayClient } from './relay';
 
 const MAX_MEDIA_BYTES = 14 * 1024 * 1024;
+const MIN_FREE_STORAGE_BYTES = 25 * 1024 * 1024;
 const VAULT_KEY_NAME = 'cove_vault_file_key_hex_v1';
 const KEYSTORE_OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
@@ -105,6 +107,70 @@ export async function wipeViewCache(): Promise<void> {
   }
 }
 
+export async function ensureFreeStorage(minBytes = MIN_FREE_STORAGE_BYTES): Promise<void> {
+  try {
+    const free = await FileSystem.getFreeDiskStorageAsync();
+    if (Number.isFinite(free) && free > 0 && free < minBytes) {
+      throw new Error('Low storage space. Free at least 25 MB before saving media.');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Low storage space')) throw err;
+  }
+}
+
+/**
+ * Compresses photos before encryption (long edge <= 1600px, JPEG 0.78).
+ * Falls back cleanly to original URI if ImageManipulator cannot decode format.
+ */
+export async function compressPhotoForSend(sourceUri: string): Promise<string> {
+  try {
+    const result = await ImageManipulator.manipulateAsync(
+      sourceUri,
+      [{ resize: { width: 1600 } }],
+      { compress: 0.78, format: ImageManipulator.SaveFormat.JPEG },
+    );
+    return result.uri;
+  } catch {
+    return sourceUri;
+  }
+}
+
+export async function generateThumbnailForPhoto(sourceUri: string): Promise<string | null> {
+  try {
+    const result = await ImageManipulator.manipulateAsync(
+      sourceUri,
+      [{ resize: { width: 320 } }],
+      { compress: 0.6, format: ImageManipulator.SaveFormat.JPEG },
+    );
+    return result.uri;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes orphaned temp recordings and encrypt/download staging files on startup.
+ */
+export async function cleanupOrphanedTempFiles(): Promise<void> {
+  try {
+    const cache = FileSystem.cacheDirectory;
+    if (!cache) return;
+    const entries = await FileSystem.readDirectoryAsync(cache).catch(() => []);
+    for (const name of entries) {
+      if (
+        name.startsWith('enc_') ||
+        name.startsWith('dl_') ||
+        name.startsWith('ImageManipulator') ||
+        (name.startsWith('recording-') && (name.endsWith('.m4a') || name.endsWith('.mp4')))
+      ) {
+        await FileSystem.deleteAsync(`${cache}${name}`, { idempotent: true }).catch(() => {});
+      }
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 /**
  * Encrypts a local photo/video/audio file into permanent private Vault storage (.cove).
  * Throws on failure — never stores a volatile cache URI fallback.
@@ -115,6 +181,7 @@ export async function persistMediaToVault(
   kind: 'photo' | 'video' | 'audio',
   mimeType?: string,
 ): Promise<{ uri: string; sizeBytes: number; encrypted: true }> {
+  await ensureFreeStorage();
   const dir = vaultDir();
   await ensureDir(dir);
   const info = await FileSystem.getInfoAsync(sourceUri);
