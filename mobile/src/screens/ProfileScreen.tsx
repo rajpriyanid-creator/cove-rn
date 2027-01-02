@@ -1,6 +1,15 @@
+/**
+ * Cove Profile & Settings (Phase 4):
+ * - E2EE-synced display name & avatar
+ * - Per-phone chat wallpaper selector (presets + custom gallery photo)
+ * - App Lock (Fingerprint/Biometric + salted PBKDF2 PIN + lock timeout)
+ * - Last seen privacy toggle (synced to relay)
+ * - Clear chats & Unpair with explicit Vault/queue disclosures + offline E2EE revoke
+ */
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,35 +19,61 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as ImagePicker from 'expo-image-picker';
 import * as ScreenCapture from 'expo-screen-capture';
 import * as Haptics from 'expo-haptics';
 import {
   CheckCircle2,
   Database,
   Fingerprint,
+  Lock,
+  Palette,
   Server,
   Shield,
   Trash2,
   User,
 } from 'lucide-react-native';
+import { generatePinSaltHex, hashPinWithSalt } from '../core/crypto';
+import { compressPhotoForSend, persistMediaToVault } from '../core/media';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
-import { ensureRelaySession, resetSessionCryptoCaches } from '../core/session';
+import {
+  ensureRelaySession,
+  resetSessionCryptoCaches,
+  sendProfileSync,
+  sendUnpairRevoke,
+} from '../core/session';
 import {
   AppSettings,
   clearAllMessages,
   clearPeers,
+  generateId,
   getPrimaryPeer,
   getStorageSecurityStatus,
   loadProfile,
   loadSettings,
   LocalProfile,
   PairedPeer,
+  saveAppLockPinMeta,
   saveProfileField,
   saveSetting,
   StorageSecurityStatus,
   vacuumDatabase,
 } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
+
+const WALLPAPER_PRESETS = [
+  { key: '', label: 'Pure Black', swatch: '#000000' },
+  { key: 'obsidian', label: 'Obsidian', swatch: '#101218' },
+  { key: 'midnight', label: 'Midnight', swatch: '#0B1628' },
+  { key: 'forest', label: 'Forest', swatch: '#0C1A14' },
+];
+
+const TIMEOUT_OPTIONS = [
+  { sec: 0, label: 'Instant' },
+  { sec: 60, label: '1m' },
+  { sec: 300, label: '5m' },
+  { sec: 900, label: '15m' },
+];
 
 interface ProfileScreenProps {
   onProfileChanged?: () => void;
@@ -56,10 +91,18 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     readReceipts: true,
     typingIndicator: true,
     showLastSeen: true,
+    appLockEnabled: false,
+    appLockTimeoutSec: 60,
+    appLockBiometric: true,
+    chatWallpaper: '',
   });
   const [secStatus, setSecStatus] = useState<StorageSecurityStatus | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+
+  const [pinModalVisible, setPinModalVisible] = useState(false);
+  const [newPin, setNewPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
 
   const load = useCallback(async () => {
     const [p, s, sec, primary] = await Promise.all([
@@ -79,7 +122,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   useEffect(() => {
     load();
     const unsub = relayClient.subscribe({
-      onStateChange: setRelayState,
+      onStateChange: (st) => setRelayState(st),
     });
     return unsub;
   }, [load]);
@@ -87,27 +130,70 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   const handleSaveProfile = async () => {
     const cleanName = displayName.trim() || 'You';
     const cleanUrl = normalizeServerUrl(serverUrl);
-    await saveProfileField('displayName', cleanName);
-    setDisplayName(cleanName);
-    setServerUrl(cleanUrl);
     setConnecting(true);
-    setHealthStatus(null);
     try {
-      await ensureRelaySession(cleanUrl);
+      await saveProfileField('displayName', cleanName);
       if (cleanUrl) {
-        setHealthStatus(
-          relayClient.connectionState === 'connected'
-            ? 'Connected'
-            : 'Registered · connecting...',
-        );
+        const updated = await ensureRelaySession(cleanUrl);
+        setProfile(updated);
+        setHealthStatus('Connected');
+      } else {
+        setHealthStatus('Saved locally');
       }
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      if (peer) {
+        sendProfileSync(peer, cleanName).catch(() => {});
+      }
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       await load();
       onProfileChanged?.();
     } catch (err) {
       setHealthStatus(err instanceof Error ? err.message : 'Connection failed');
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const handlePickAvatar = async () => {
+    if (!peer) {
+      Alert.alert('Pair first', 'Pair with your contact to share your encrypted profile photo.');
+      return;
+    }
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) return;
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.72,
+      });
+      if (res.canceled || !res.assets[0]) return;
+      const compressed = await compressPhotoForSend(res.assets[0].uri);
+      const id = await generateId('avatar');
+      const stored = await persistMediaToVault(compressed, id, 'photo', 'image/jpeg');
+      await sendProfileSync(peer, displayName.trim() || 'You', stored.uri);
+      Alert.alert('Updated', 'Your encrypted profile photo was sent to your contact.');
+    } catch (err) {
+      Alert.alert('Avatar error', err instanceof Error ? err.message : 'Could not update avatar.');
+    }
+  };
+
+  const handlePickWallpaperPhoto = async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) return;
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.75,
+      });
+      if (res.canceled || !res.assets[0]) return;
+      const compressed = await compressPhotoForSend(res.assets[0].uri);
+      const wpId = await generateId('wallpaper');
+      const stored = await persistMediaToVault(compressed, wpId, 'photo', 'image/jpeg');
+      await handleToggle('chatWallpaper', stored.uri);
+      onProfileChanged?.();
+    } catch (err) {
+      Alert.alert('Wallpaper error', err instanceof Error ? err.message : 'Could not set wallpaper.');
     }
   };
 
@@ -130,19 +216,47 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
 
   const handleToggle = async <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     await Haptics.selectionAsync().catch(() => {});
+    if (key === 'appLockEnabled' && value === true) {
+      setNewPin('');
+      setConfirmPin('');
+      setPinModalVisible(true);
+      return;
+    }
     setSettings((prev) => ({ ...prev, [key]: value }));
     await saveSetting(key, value);
 
     if (key === 'screenshotProtection') {
-      if (value) {
-        await ScreenCapture.preventScreenCaptureAsync();
-      } else {
-        await ScreenCapture.allowScreenCaptureAsync();
-      }
+      if (value) await ScreenCapture.preventScreenCaptureAsync();
+      else await ScreenCapture.allowScreenCaptureAsync();
     }
     if (key === 'showLastSeen') {
       await relayClient.updatePresencePrivacy(Boolean(value)).catch(() => {});
     }
+    if (key === 'appLockEnabled' && value === false) {
+      await saveAppLockPinMeta(null);
+    }
+    onProfileChanged?.();
+  };
+
+  const handleSavePin = async () => {
+    if (!/^\d{4,6}$/.test(newPin.trim())) {
+      Alert.alert('Invalid PIN', 'Enter a 4 to 6 digit numeric PIN.');
+      return;
+    }
+    if (newPin.trim() !== confirmPin.trim()) {
+      Alert.alert('PIN mismatch', 'Both PIN entries must match.');
+      return;
+    }
+    const saltHex = await generatePinSaltHex();
+    const hashHex = hashPinWithSalt(newPin.trim(), saltHex);
+    await saveAppLockPinMeta({ saltHex, hashHex });
+    await saveSetting('appLockEnabled', true);
+    setSettings((prev) => ({ ...prev, appLockEnabled: true }));
+    setPinModalVisible(false);
+    setNewPin('');
+    setConfirmPin('');
+    onProfileChanged?.();
+    Alert.alert('App Lock enabled', 'Cove will lock automatically and hide previews in the app switcher.');
   };
 
   const handleCompactDb = async () => {
@@ -153,37 +267,46 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   };
 
   const handleClearMessages = () => {
-    Alert.alert('Clear chats', 'Delete all messages from this device?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Clear',
-        style: 'destructive',
-        onPress: async () => {
-          await clearAllMessages();
-          await load();
-          onProfileChanged?.();
+    Alert.alert(
+      'Clear chats',
+      'Deletes all messages and unsent queued actions from THIS device only. Saved Vault media stays intact.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear chats',
+          style: 'destructive',
+          onPress: async () => {
+            await clearAllMessages();
+            await load();
+            onProfileChanged?.();
+          },
         },
-      },
-    ]);
+      ],
+    );
   };
 
   const handleUnpair = () => {
-    Alert.alert('Unpair contact', 'Remove your paired contact from this device?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Unpair',
-        style: 'destructive',
-        onPress: async () => {
-          if (peer) {
-            await relayClient.revokePairing(peer.deviceId).catch(() => {});
-          }
-          resetSessionCryptoCaches();
-          await clearPeers();
-          await load();
-          onProfileChanged?.();
+    Alert.alert(
+      'Unpair contact',
+      'Removes your contact from this device, deletes queued messages and relay media for this pair, and notifies your contact (even if offline). Existing local Vault items remain on this phone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Unpair',
+          style: 'destructive',
+          onPress: async () => {
+            if (peer) {
+              await sendUnpairRevoke(peer).catch(() => {});
+              await relayClient.revokePairing(peer.deviceId).catch(() => {});
+            }
+            resetSessionCryptoCaches();
+            await clearPeers();
+            await load();
+            onProfileChanged?.();
+          },
         },
-      },
-    ]);
+      ],
+    );
   };
 
   return (
@@ -191,7 +314,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
       <View style={styles.header}>
         <View>
           <Text style={styles.title}>Profile</Text>
-          <Text style={styles.subtitle}>Identity, connection &amp; privacy</Text>
+          <Text style={styles.subtitle}>Identity, lock, look &amp; privacy</Text>
         </View>
         <View style={styles.statusPill}>
           <View
@@ -219,7 +342,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
             <User size={16} color={colors.textPrimary} />
             <Text style={styles.cardTitle}>IDENTITY</Text>
           </View>
-          <Text style={styles.label}>Display name</Text>
+          <Text style={styles.label}>Display name (synced E2EE)</Text>
           <TextInput
             value={displayName}
             onChangeText={setDisplayName}
@@ -227,6 +350,9 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
             placeholderTextColor={colors.textMuted}
             style={styles.input}
           />
+          <Pressable onPress={handlePickAvatar} style={styles.secondaryBtn}>
+            <Text style={styles.secondaryBtnText}>CHANGE PROFILE PHOTO</Text>
+          </Pressable>
           <Text style={styles.label}>Safety fingerprint</Text>
           <View style={styles.fpBox}>
             <Fingerprint size={15} color={colors.textPrimary} />
@@ -241,6 +367,106 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               </View>
             </>
           ) : null}
+        </View>
+
+        <View style={styles.card}>
+          <View style={styles.cardHeader}>
+            <Lock size={16} color={colors.textPrimary} />
+            <Text style={styles.cardTitle}>APP LOCK</Text>
+          </View>
+          <View style={styles.toggleRow}>
+            <View style={styles.toggleText}>
+              <Text style={styles.toggleTitle}>Fingerprint / PIN lock</Text>
+              <Text style={styles.toggleSub}>Hides content in app switcher while locked.</Text>
+            </View>
+            <Switch
+              value={settings.appLockEnabled}
+              onValueChange={(v) => handleToggle('appLockEnabled', v)}
+              trackColor={{ false: colors.border, true: colors.borderStrong }}
+              thumbColor={settings.appLockEnabled ? colors.accent : colors.textSecondary}
+            />
+          </View>
+          {settings.appLockEnabled && (
+            <>
+              <View style={styles.divider} />
+              <View style={styles.toggleRow}>
+                <View style={styles.toggleText}>
+                  <Text style={styles.toggleTitle}>Allow fingerprint</Text>
+                  <Text style={styles.toggleSub}>Use biometric unlock before PIN.</Text>
+                </View>
+                <Switch
+                  value={settings.appLockBiometric}
+                  onValueChange={(v) => handleToggle('appLockBiometric', v)}
+                  trackColor={{ false: colors.border, true: colors.borderStrong }}
+                  thumbColor={settings.appLockBiometric ? colors.accent : colors.textSecondary}
+                />
+              </View>
+              <Text style={styles.label}>Lock timeout</Text>
+              <View style={styles.chipRow}>
+                {TIMEOUT_OPTIONS.map((opt) => (
+                  <Pressable
+                    key={opt.sec}
+                    onPress={() => handleToggle('appLockTimeoutSec', opt.sec)}
+                    style={[
+                      styles.optChip,
+                      settings.appLockTimeoutSec === opt.sec && styles.optChipActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.optChipText,
+                        settings.appLockTimeoutSec === opt.sec && styles.optChipTextActive,
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              <Pressable
+                onPress={() => {
+                  setNewPin('');
+                  setConfirmPin('');
+                  setPinModalVisible(true);
+                }}
+                style={styles.secondaryBtn}
+              >
+                <Text style={styles.secondaryBtnText}>CHANGE PIN</Text>
+              </Pressable>
+            </>
+          )}
+        </View>
+
+        <View style={styles.card}>
+          <View style={styles.cardHeader}>
+            <Palette size={16} color={colors.textPrimary} />
+            <Text style={styles.cardTitle}>CHAT WALLPAPER</Text>
+          </View>
+          <View style={styles.chipRow}>
+            {WALLPAPER_PRESETS.map((wp) => (
+              <Pressable
+                key={wp.key || 'black'}
+                onPress={() => handleToggle('chatWallpaper', wp.key)}
+                style={[
+                  styles.wpSwatchWrap,
+                  settings.chatWallpaper === wp.key && styles.optChipActive,
+                ]}
+              >
+                <View style={[styles.wpSwatch, { backgroundColor: wp.swatch }]} />
+                <Text
+                  style={[
+                    styles.optChipText,
+                    settings.chatWallpaper === wp.key && styles.optChipTextActive,
+                  ]}
+                >
+                  {wp.label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          <Pressable onPress={handlePickWallpaperPhoto} style={styles.secondaryBtn}>
+            <Text style={styles.secondaryBtnText}>CHOOSE PHOTO WALLPAPER</Text>
+          </Pressable>
         </View>
 
         <View style={styles.card}>
@@ -260,28 +486,23 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
             style={styles.input}
           />
           <View style={styles.btnRow}>
-            <Pressable
-              onPress={handleTestRelay}
-              style={({ pressed }) => [styles.secondaryBtn, styles.flexBtn, pressed && styles.pressed]}
-            >
+            <Pressable onPress={handleTestRelay} style={[styles.secondaryBtn, styles.flexBtn]}>
               <Text style={styles.secondaryBtnText}>TEST</Text>
             </Pressable>
             <Pressable
               onPress={handleSaveProfile}
               disabled={connecting}
-              style={({ pressed }) => [styles.primaryBtn, styles.flexBtn, pressed && styles.pressed]}
+              style={[styles.primaryBtn, styles.flexBtn]}
             >
-              <Text style={styles.primaryBtnText}>
-                {connecting ? 'CONNECTING...' : 'SAVE & CONNECT'}
-              </Text>
+              <Text style={styles.primaryBtnText}>{connecting ? 'SAVING...' : 'SAVE & CONNECT'}</Text>
             </Pressable>
           </View>
-          {healthStatus && (
+          {healthStatus ? (
             <View style={styles.healthRow}>
-              <CheckCircle2 size={13} color={colors.textPrimary} />
+              <CheckCircle2 size={14} color={colors.textPrimary} />
               <Text style={styles.healthText}>{healthStatus}</Text>
             </View>
-          )}
+          ) : null}
         </View>
 
         <View style={styles.card}>
@@ -289,7 +510,6 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
             <Shield size={16} color={colors.textPrimary} />
             <Text style={styles.cardTitle}>PRIVACY</Text>
           </View>
-
           <View style={styles.toggleRow}>
             <View style={styles.toggleText}>
               <Text style={styles.toggleTitle}>Block screenshots</Text>
@@ -302,13 +522,11 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               thumbColor={settings.screenshotProtection ? colors.accent : colors.textSecondary}
             />
           </View>
-
           <View style={styles.divider} />
-
           <View style={styles.toggleRow}>
             <View style={styles.toggleText}>
               <Text style={styles.toggleTitle}>Read receipts</Text>
-              <Text style={styles.toggleSub}>Show when messages have been opened.</Text>
+              <Text style={styles.toggleSub}>Show when messages have been opened on screen.</Text>
             </View>
             <Switch
               value={settings.readReceipts}
@@ -317,9 +535,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               thumbColor={settings.readReceipts ? colors.accent : colors.textSecondary}
             />
           </View>
-
           <View style={styles.divider} />
-
           <View style={styles.toggleRow}>
             <View style={styles.toggleText}>
               <Text style={styles.toggleTitle}>Typing indicator</Text>
@@ -332,9 +548,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               thumbColor={settings.typingIndicator ? colors.accent : colors.textSecondary}
             />
           </View>
-
           <View style={styles.divider} />
-
           <View style={styles.toggleRow}>
             <View style={styles.toggleText}>
               <Text style={styles.toggleTitle}>Last seen</Text>
@@ -376,10 +590,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               <Text style={styles.statValue}>{secStatus?.mediaCount ?? 0}</Text>
             </View>
           </View>
-          <Pressable
-            onPress={handleCompactDb}
-            style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed]}
-          >
+          <Pressable onPress={handleCompactDb} style={styles.secondaryBtn}>
             <Text style={styles.secondaryBtnText}>OPTIMIZE STORAGE</Text>
           </Pressable>
         </View>
@@ -387,24 +598,55 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
         <View style={styles.card}>
           <View style={styles.cardHeader}>
             <Trash2 size={16} color={colors.danger} />
-            <Text style={styles.cardTitle}>DATA CONTROLS</Text>
+            <Text style={[styles.cardTitle, { color: colors.danger }]}>DATA CONTROLS</Text>
           </View>
           <View style={styles.btnRow}>
-            <Pressable
-              onPress={handleClearMessages}
-              style={({ pressed }) => [styles.dangerBtn, pressed && styles.pressed]}
-            >
+            <Pressable onPress={handleClearMessages} style={[styles.dangerBtn, styles.flexBtn]}>
               <Text style={styles.dangerBtnText}>CLEAR CHATS</Text>
             </Pressable>
-            <Pressable
-              onPress={handleUnpair}
-              style={({ pressed }) => [styles.dangerBtn, pressed && styles.pressed]}
-            >
-              <Text style={styles.dangerBtnText}>UNPAIR PEER</Text>
+            <Pressable onPress={handleUnpair} style={[styles.dangerBtn, styles.flexBtn]}>
+              <Text style={styles.dangerBtnText}>UNPAIR</Text>
             </Pressable>
           </View>
         </View>
       </ScrollView>
+
+      <Modal visible={pinModalVisible} transparent animationType="fade" onRequestClose={() => setPinModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Set App Lock PIN</Text>
+            <Text style={styles.toggleSub}>4–6 digits, stored as a salted slow hash in Android Keystore.</Text>
+            <TextInput
+              value={newPin}
+              onChangeText={setNewPin}
+              placeholder="New PIN"
+              placeholderTextColor={colors.textMuted}
+              keyboardType="number-pad"
+              secureTextEntry
+              maxLength={6}
+              style={styles.input}
+            />
+            <TextInput
+              value={confirmPin}
+              onChangeText={setConfirmPin}
+              placeholder="Confirm PIN"
+              placeholderTextColor={colors.textMuted}
+              keyboardType="number-pad"
+              secureTextEntry
+              maxLength={6}
+              style={styles.input}
+            />
+            <View style={styles.btnRow}>
+              <Pressable onPress={() => setPinModalVisible(false)} style={[styles.secondaryBtn, styles.flexBtn]}>
+                <Text style={styles.secondaryBtnText}>CANCEL</Text>
+              </Pressable>
+              <Pressable onPress={handleSavePin} style={[styles.primaryBtn, styles.flexBtn]}>
+                <Text style={styles.primaryBtnText}>SAVE PIN</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -439,12 +681,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    backgroundColor: colors.card,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: radius.full,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
   dot: {
     width: 6,
@@ -454,8 +696,8 @@ const styles = StyleSheet.create({
   statusPillText: {
     fontSize: 9,
     fontWeight: '700',
-    color: colors.textSecondary,
     letterSpacing: 0.8,
+    color: colors.textPrimary,
   },
   content: {
     padding: spacing.lg,
@@ -466,7 +708,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.md,
+    borderRadius: radius.lg,
     padding: spacing.lg,
     gap: spacing.sm,
   },
@@ -479,42 +721,16 @@ const styles = StyleSheet.create({
   cardTitle: {
     fontSize: 11,
     fontWeight: '700',
-    letterSpacing: 0.9,
+    letterSpacing: 1,
     color: colors.textPrimary,
-  },
-  statGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-  },
-  statBox: {
-    flexBasis: '47%',
-    flexGrow: 1,
-    backgroundColor: colors.bgPrimary,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.sm,
-    padding: spacing.md,
-  },
-  statLabel: {
-    fontSize: 9,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-    color: colors.textSecondary,
-  },
-  statValue: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    marginTop: 4,
-    fontVariant: ['tabular-nums'],
   },
   label: {
     fontSize: 11,
     color: colors.textSecondary,
+    marginTop: 4,
   },
   input: {
-    height: 44,
+    minHeight: 44,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -529,17 +745,17 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.sm,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.md,
     padding: spacing.md,
   },
   fpText: {
-    fontSize: 11,
-    fontWeight: '600',
+    fontSize: 13,
+    fontWeight: '700',
     color: colors.textPrimary,
-    letterSpacing: 0.6,
-    flex: 1,
+    letterSpacing: 0.8,
     fontVariant: ['tabular-nums'],
+    flex: 1,
   },
   btnRow: {
     flexDirection: 'row',
@@ -556,13 +772,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   primaryBtnText: {
-    color: colors.accentText,
+    fontSize: 11,
     fontWeight: '700',
-    fontSize: 12,
     letterSpacing: 0.8,
+    color: colors.accentText,
   },
   secondaryBtn: {
-    backgroundColor: colors.bgPrimary,
+    backgroundColor: colors.bgSecondary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
     borderRadius: radius.full,
@@ -570,34 +786,33 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   secondaryBtnText: {
-    color: colors.textPrimary,
-    fontWeight: '700',
     fontSize: 11,
-    letterSpacing: 0.7,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    color: colors.textPrimary,
   },
   dangerBtn: {
-    flex: 1,
     backgroundColor: colors.bgPrimary,
     borderWidth: 1,
-    borderColor: 'rgba(239, 68, 68, 0.45)',
+    borderColor: colors.danger,
     borderRadius: radius.full,
     paddingVertical: spacing.md,
     alignItems: 'center',
   },
   dangerBtnText: {
-    color: colors.danger,
-    fontWeight: '700',
     fontSize: 11,
-    letterSpacing: 0.7,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    color: colors.danger,
   },
   healthRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    marginTop: 2,
+    marginTop: 4,
   },
   healthText: {
-    fontSize: 11,
+    fontSize: 12,
     color: colors.textSecondary,
   },
   toggleRow: {
@@ -605,13 +820,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.md,
-    paddingVertical: 4,
   },
   toggleText: {
     flex: 1,
   },
   toggleTitle: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '600',
     color: colors.textPrimary,
   },
@@ -624,8 +838,94 @@ const styles = StyleSheet.create({
   divider: {
     height: 1,
     backgroundColor: colors.border,
+    marginVertical: 4,
   },
-  pressed: {
-    opacity: 0.76,
+  chipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+    marginVertical: 4,
+  },
+  optChip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+    borderRadius: radius.full,
+    backgroundColor: colors.bgSecondary,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  optChipActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  optChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  optChipTextActive: {
+    color: colors.accentText,
+  },
+  wpSwatchWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: 6,
+    borderRadius: radius.full,
+    backgroundColor: colors.bgSecondary,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  wpSwatch: {
+    width: 14,
+    height: 14,
+    borderRadius: radius.full,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  statGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  statBox: {
+    width: '48%',
+    backgroundColor: colors.bgPrimary,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+  },
+  statLabel: {
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    color: colors.textSecondary,
+  },
+  statValue: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    marginTop: 4,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: colors.overlay,
+    justifyContent: 'center',
+    padding: spacing.xl,
+  },
+  modalCard: {
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.xl,
+    padding: spacing.xl,
+    gap: spacing.md,
+  },
+  modalTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+    color: colors.textPrimary,
   },
 });

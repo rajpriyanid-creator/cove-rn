@@ -11,6 +11,9 @@ export const ALLOWED_ENVELOPE_KINDS = new Set([
   'edit',
   'delete',
   'reaction',
+  'pin',
+  'profile',
+  'memory',
   'revoke',
   'signal',
 ]);

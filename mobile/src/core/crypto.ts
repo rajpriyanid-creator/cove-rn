@@ -14,6 +14,7 @@ import * as SecureStore from 'expo-secure-store';
 import { p256 } from '@noble/curves/p256';
 import { gcm } from '@noble/ciphers/aes';
 import { hkdf } from '@noble/hashes/hkdf';
+import { pbkdf2 } from '@noble/hashes/pbkdf2';
 import { sha256 } from '@noble/hashes/sha256';
 
 export interface EcPublicJwk {
@@ -48,7 +49,17 @@ export interface EncryptedEnvelope {
   signature: string;
   sentAt: number;
   expiresAt: number;
-  kind: 'msg' | 'receipt' | 'edit' | 'delete' | 'reaction' | 'revoke' | 'signal';
+  kind:
+    | 'msg'
+    | 'receipt'
+    | 'edit'
+    | 'delete'
+    | 'reaction'
+    | 'pin'
+    | 'profile'
+    | 'memory'
+    | 'revoke'
+    | 'signal';
 }
 
 export interface EncryptedMediaRef {
@@ -68,6 +79,8 @@ export interface MessagePayload {
   replyPreview?: string | null;
   mediaKind?: 'photo' | 'video' | 'audio';
   media?: EncryptedMediaRef;
+  isMoment?: boolean;
+  expiresAt?: number | null;
 }
 
 export interface ReceiptPayload {
@@ -84,6 +97,55 @@ export interface EditPayload {
 export interface DeletePayload {
   messageId: string;
   deletedAt: number;
+}
+
+export interface ReactionPayload {
+  messageId: string;
+  emoji: string | null;
+  reactedAt: number;
+}
+
+export interface PinPayload {
+  messageId: string;
+  pinned: boolean;
+  pinnedAt: number;
+}
+
+export interface ProfileSyncPayload {
+  displayName: string;
+  avatarMedia?: EncryptedMediaRef | null;
+  updatedAt: number;
+}
+
+export interface SharedMemoryPayload {
+  mediaId: string;
+  messageId?: string | null;
+  media?: EncryptedMediaRef;
+  title: string;
+  action: 'add' | 'remove';
+  updatedAt: number;
+}
+
+export async function generatePinSaltHex(): Promise<string> {
+  return bytesToHex(await Crypto.getRandomBytesAsync(16));
+}
+
+/** Salted slow PBKDF2-SHA256 hash for App Lock PIN (never stores plaintext PIN). */
+export function hashPinWithSalt(pin: string, saltHex: string): string {
+  const key = pbkdf2(sha256, textEncoder.encode(pin), hexToBytes(saltHex), {
+    c: 20_000,
+    dkLen: 32,
+  });
+  return bytesToHex(key);
+}
+
+export function constantTimeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 export const SIGNAL_MAX_SKEW_MS = 60 * 1000;

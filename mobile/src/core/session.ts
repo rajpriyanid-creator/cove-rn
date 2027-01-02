@@ -20,7 +20,11 @@ import {
   EncryptedMediaRef,
   getOrCreateIdentityKeys,
   MessagePayload,
+  PinPayload,
+  ProfileSyncPayload,
+  ReactionPayload,
   ReceiptPayload,
+  SharedMemoryPayload,
   signRegistrationPoP,
   validatePeerPublicKeys,
 } from './crypto';
@@ -35,6 +39,7 @@ import { fetchNativeFcmToken } from './notifications';
 import { normalizeServerUrl, PeerResponse, relayClient, RejectReason, SignalPayload } from './relay';
 import {
   bumpOutboxAttempt,
+  clearPeers,
   deleteMessageById,
   enqueueOutbox,
   generateId,
@@ -52,16 +57,22 @@ import {
   markOutboxDone,
   markReadReceiptsSent,
   PairedPeer,
+  purgeExpiredMoments,
   saveMediaItem,
   saveMessage,
   savePendingEdit,
   saveProfileField,
   saveQuarantinedEnvelope,
   saveTombstone,
+  setMediaSharedMemory,
+  setMessagePinned,
+  setMessageReaction,
+  StoredMediaItem,
   StoredMessage,
   updateMessageMediaState,
   updateMessageStatus,
   updateMessageText,
+  updatePeerProfile,
   upsertPeer,
 } from './storage';
 
@@ -365,6 +376,8 @@ export async function sendEncryptedMessage(
       replyPreview: msg.replyPreview,
       mediaKind,
       media: mediaRef,
+      isMoment: Boolean(msg.isMoment),
+      expiresAt: msg.isMoment ? (msg.expiresAt ?? msg.createdAt + 24 * 60 * 60 * 1000) : null,
     };
 
     const envelope = await encryptAndSignEnvelope({
@@ -377,6 +390,7 @@ export async function sendEncryptedMessage(
       sharedKey,
       myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
       sentAt: msg.createdAt,
+      ttlMs: msg.isMoment ? 24 * 60 * 60 * 1000 : undefined,
     });
 
     await relayClient.sendEnvelope(envelope);
@@ -454,6 +468,115 @@ export async function sendReadReceipt(peer: PairedPeer, messageIds: string[]): P
   await flushOutbox().catch(() => {});
 }
 
+export async function sendReaction(
+  peer: PairedPeer,
+  messageId: string,
+  emoji: string | null,
+): Promise<void> {
+  await enqueueOutbox({
+    id: `react_${messageId}`,
+    kind: 'reaction',
+    peerId: peer.deviceId,
+    targetId: messageId,
+    payloadJson: JSON.stringify({ messageId, emoji, reactedAt: Date.now() }),
+  });
+  await flushOutbox().catch(() => {});
+}
+
+export async function sendPinToggle(
+  peer: PairedPeer,
+  messageId: string,
+  pinned: boolean,
+  pinnedAt = Date.now(),
+): Promise<void> {
+  await enqueueOutbox({
+    id: `pin_${messageId}`,
+    kind: 'pin',
+    peerId: peer.deviceId,
+    targetId: messageId,
+    payloadJson: JSON.stringify({ messageId, pinned, pinnedAt }),
+  });
+  await flushOutbox().catch(() => {});
+}
+
+export async function sendProfileSync(
+  peer: PairedPeer,
+  displayName: string,
+  avatarUri?: string | null,
+): Promise<void> {
+  let avatarMedia: EncryptedMediaRef | null = null;
+  if (avatarUri) {
+    avatarMedia = await uploadEncryptedMedia({
+      blobId: await generateId('blob'),
+      localUri: avatarUri,
+      recipientDeviceId: peer.deviceId,
+      mediaKind: 'photo',
+      mimeType: 'image/jpeg',
+      title: 'Avatar',
+    }).catch(() => null);
+  }
+  await enqueueOutbox({
+    id: await generateId('prof'),
+    kind: 'profile',
+    peerId: peer.deviceId,
+    targetId: peer.deviceId,
+    payloadJson: JSON.stringify({ displayName, avatarMedia, updatedAt: Date.now() }),
+  });
+  await flushOutbox().catch(() => {});
+}
+
+export async function sendSharedMemoryToggle(
+  peer: PairedPeer,
+  item: StoredMediaItem,
+  add: boolean,
+): Promise<void> {
+  let media: EncryptedMediaRef | undefined;
+  if (add && item.kind === 'photo') {
+    media = await uploadEncryptedMedia({
+      blobId: await generateId('blob'),
+      localUri: item.uri,
+      recipientDeviceId: peer.deviceId,
+      mediaKind: 'photo',
+      mimeType: item.mimeType || 'image/jpeg',
+      title: item.title,
+    }).catch(() => undefined);
+  }
+  await enqueueOutbox({
+    id: `mem_${item.id}`,
+    kind: 'memory',
+    peerId: peer.deviceId,
+    targetId: item.id,
+    payloadJson: JSON.stringify({
+      mediaId: item.id,
+      messageId: item.messageId ?? null,
+      media,
+      title: item.title,
+      action: add ? 'add' : 'remove',
+      updatedAt: Date.now(),
+    }),
+  });
+  await flushOutbox().catch(() => {});
+}
+
+export async function sendUnpairRevoke(peer: PairedPeer): Promise<void> {
+  await enqueueOutbox({
+    id: `rev_${peer.deviceId}`,
+    kind: 'revoke',
+    peerId: peer.deviceId,
+    targetId: peer.deviceId,
+    payloadJson: JSON.stringify({ revokedAt: Date.now() }),
+  });
+  await flushOutbox().catch(() => {});
+}
+
+export async function runMomentExpirySweep(): Promise<boolean> {
+  const { deletedCount, blobIds } = await purgeExpiredMoments(Date.now());
+  for (const b of blobIds) {
+    relayClient.deleteMediaBlob(b).catch(() => {});
+  }
+  return deletedCount > 0;
+}
+
 export async function flushOutbox(): Promise<void> {
   if (outboxInFlight || !relayClient.isRegistered) return;
   outboxInFlight = true;
@@ -518,6 +641,75 @@ export async function flushOutbox(): Promise<void> {
           if (payload.status === 'read') {
             await markReadReceiptsSent(payload.messageIds);
           }
+          await markOutboxDone(item.id);
+        } else if (item.kind === 'reaction') {
+          const payload = JSON.parse(item.payloadJson) as ReactionPayload;
+          const env = await encryptAndSignEnvelope<ReactionPayload>({
+            id: await generateId('react'),
+            conversationId: convId,
+            senderDeviceId: profile.deviceId,
+            recipientDeviceId: peer.deviceId,
+            kind: 'reaction',
+            payload,
+            sharedKey,
+            myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
+          });
+          await relayClient.sendEnvelope(env);
+          await markOutboxDone(item.id);
+        } else if (item.kind === 'pin') {
+          const payload = JSON.parse(item.payloadJson) as PinPayload;
+          const env = await encryptAndSignEnvelope<PinPayload>({
+            id: await generateId('pin'),
+            conversationId: convId,
+            senderDeviceId: profile.deviceId,
+            recipientDeviceId: peer.deviceId,
+            kind: 'pin',
+            payload,
+            sharedKey,
+            myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
+          });
+          await relayClient.sendEnvelope(env);
+          await markOutboxDone(item.id);
+        } else if (item.kind === 'profile') {
+          const payload = JSON.parse(item.payloadJson) as ProfileSyncPayload;
+          const env = await encryptAndSignEnvelope<ProfileSyncPayload>({
+            id: item.id,
+            conversationId: convId,
+            senderDeviceId: profile.deviceId,
+            recipientDeviceId: peer.deviceId,
+            kind: 'profile',
+            payload,
+            sharedKey,
+            myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
+          });
+          await relayClient.sendEnvelope(env);
+          await markOutboxDone(item.id);
+        } else if (item.kind === 'memory') {
+          const payload = JSON.parse(item.payloadJson) as SharedMemoryPayload;
+          const env = await encryptAndSignEnvelope<SharedMemoryPayload>({
+            id: await generateId('mem'),
+            conversationId: convId,
+            senderDeviceId: profile.deviceId,
+            recipientDeviceId: peer.deviceId,
+            kind: 'memory',
+            payload,
+            sharedKey,
+            myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
+          });
+          await relayClient.sendEnvelope(env);
+          await markOutboxDone(item.id);
+        } else if (item.kind === 'revoke') {
+          const env = await encryptAndSignEnvelope({
+            id: item.id,
+            conversationId: convId,
+            senderDeviceId: profile.deviceId,
+            recipientDeviceId: peer.deviceId,
+            kind: 'revoke',
+            payload: { revokedAt: Date.now() },
+            sharedKey,
+            myEcdsaPrivateBytes: identity.ecdsaPrivateBytes,
+          });
+          await relayClient.sendEnvelope(env);
           await markOutboxDone(item.id);
         }
       } catch {
@@ -663,10 +855,106 @@ export async function processIncomingEnvelope(
       return { chatChanged: true, vaultChanged: deletedMedia };
     }
 
+    if (envelope.kind === 'reaction') {
+      const payload = decryptOrQuarantine<ReactionPayload>();
+      if (!payload || typeof payload.messageId !== 'string') {
+        return { chatChanged: false, vaultChanged: false, quarantined: true };
+      }
+      await setMessageReaction(payload.messageId, envelope.senderDeviceId, payload.emoji ?? null);
+      await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged: false };
+    }
+
+    if (envelope.kind === 'pin') {
+      const payload = decryptOrQuarantine<PinPayload>();
+      if (!payload || typeof payload.messageId !== 'string') {
+        return { chatChanged: false, vaultChanged: false, quarantined: true };
+      }
+      await setMessagePinned(payload.messageId, envelope.senderDeviceId, Boolean(payload.pinned), payload.pinnedAt || envelope.sentAt);
+      await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged: false };
+    }
+
+    if (envelope.kind === 'profile') {
+      const payload = decryptOrQuarantine<ProfileSyncPayload>();
+      if (!payload || typeof payload.displayName !== 'string') {
+        return { chatChanged: false, vaultChanged: false, quarantined: true };
+      }
+      let avatarUri: string | undefined;
+      if (payload.avatarMedia?.blobId) {
+        try {
+          const localId = await generateId('avatar');
+          const dl = await downloadAndDecryptMedia({ localId, media: payload.avatarMedia });
+          avatarUri = dl.uri;
+          relayClient.deleteMediaBlob(payload.avatarMedia.blobId).catch(() => {});
+        } catch {}
+      }
+      await updatePeerProfile(envelope.senderDeviceId, payload.displayName, avatarUri);
+      await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged: false };
+    }
+
+    if (envelope.kind === 'memory') {
+      const payload = decryptOrQuarantine<SharedMemoryPayload>();
+      if (!payload || typeof payload.mediaId !== 'string') {
+        return { chatChanged: false, vaultChanged: false, quarantined: true };
+      }
+      if (payload.action === 'remove') {
+        await setMediaSharedMemory(payload.mediaId, false).catch(() => {});
+      } else if (payload.media?.blobId) {
+        try {
+          const dl = await downloadAndDecryptMedia({ localId: payload.mediaId, media: payload.media });
+          await saveMediaItem({
+            id: payload.mediaId,
+            kind: 'photo',
+            uri: dl.uri,
+            title: payload.title || 'Shared memory',
+            mimeType: payload.media.mimeType || 'image/jpeg',
+            sizeBytes: dl.sizeBytes,
+            saved: true,
+            favourite: true,
+            source: 'snap',
+            direction: 'received',
+            encrypted: true,
+            isSharedMemory: true,
+            messageId: payload.messageId ?? null,
+            createdAt: payload.updatedAt || envelope.sentAt,
+          });
+          relayClient.deleteMediaBlob(payload.media.blobId).catch(() => {});
+        } catch {}
+      } else {
+        await setMediaSharedMemory(payload.mediaId, true).catch(() => {});
+      }
+      await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: false, vaultChanged: true };
+    }
+
+    if (envelope.kind === 'revoke') {
+      const payload = decryptOrQuarantine<{ revokedAt?: number }>();
+      if (!payload) {
+        return { chatChanged: false, vaultChanged: false, quarantined: true };
+      }
+      resetSessionCryptoCaches();
+      await clearPeers();
+      await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+      return { chatChanged: true, vaultChanged: false };
+    }
+
     if (envelope.kind === 'msg') {
       const payload = decryptOrQuarantine<MessagePayload>();
       if (!payload || typeof payload.text !== 'string') {
         return { chatChanged: false, vaultChanged: false, quarantined: true };
+      }
+
+      // Feature 7 & 8: Reject late-arriving expired 24-hour moments immediately
+      const isMoment = Boolean(payload.isMoment);
+      const momentExpiresAt = isMoment ? (payload.expiresAt ?? envelope.sentAt + 24 * 60 * 60 * 1000) : null;
+      if (isMoment && momentExpiresAt !== null && momentExpiresAt <= Date.now()) {
+        if (payload.media?.blobId) {
+          relayClient.deleteMediaBlob(payload.media.blobId).catch(() => {});
+        }
+        await relayClient.ackEnvelopes([envelope.id]).catch(() => {});
+        return { chatChanged: false, vaultChanged: false };
       }
 
       // 1.6 Check tombstones BEFORE downloading media so deleted messages never leave orphan Vault files
@@ -717,6 +1005,9 @@ export async function processIncomingEnvelope(
             source: validMediaRef.mediaKind === 'audio' ? 'chat' : 'snap',
             direction: 'received',
             encrypted: downloaded.encrypted,
+            isMoment,
+            expiresAt: momentExpiresAt,
+            messageId: envelope.id,
             createdAt: envelope.sentAt,
           });
           mediaState = 'done';
@@ -744,6 +1035,8 @@ export async function processIncomingEnvelope(
         readReceiptSent: false,
         editedAt: null,
         starred: false,
+        isMoment,
+        expiresAt: momentExpiresAt,
         createdAt: envelope.sentAt,
       };
       const saved = await saveMessage(stored);

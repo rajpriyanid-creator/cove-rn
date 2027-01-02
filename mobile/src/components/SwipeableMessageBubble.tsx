@@ -1,3 +1,11 @@
+/**
+ * Memoized, swipe-to-reply message bubble with:
+ * - Native RNGH rightward swipe claiming gesture before Android ViewPager2
+ * - Phase 2 delivery states (Clock, Check, grey CheckCheck, bright CheckCheck, red RotateCw)
+ * - Phase 4 emoji reactions pill, Pin indicator, 24h Moment timer badge, highlight flash
+ * - Phase 1.5 encrypted .cove thumbnail decryption + tap-to-retry failed downloads
+ * - Font-scale safe (no fixed maxHeight on text rows)
+ */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -10,9 +18,19 @@ import {
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import * as Haptics from 'expo-haptics';
-import { Check, CheckCheck, Clock, CornerUpLeft, ImageOff, Play, RotateCw, Star } from 'lucide-react-native';
+import {
+  Check,
+  CheckCheck,
+  Clock,
+  CornerUpLeft,
+  ImageOff,
+  Pin,
+  Play,
+  RotateCw,
+  Star,
+} from 'lucide-react-native';
 import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
-import { StoredMessage } from '../core/storage';
+import { parseReactionsMap, StoredMessage } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
 import { VoiceNoteBubble } from './VoiceNoteBubble';
 
@@ -28,8 +46,18 @@ export function formatMsgTime(ts: number): string {
   return `${hh}:${String(m).padStart(2, '0')} ${ampm}`;
 }
 
+function formatMomentLeft(expiresAt: number): string {
+  const diffMs = expiresAt - Date.now();
+  if (diffMs <= 0) return 'Expired';
+  const mins = Math.ceil(diffMs / 60_000);
+  if (mins < 60) return `${mins}m left`;
+  return `${Math.floor(mins / 60)}h left`;
+}
+
 interface SwipeableMessageBubbleProps {
   item: StoredMessage;
+  highlighted?: boolean;
+  showUnreadDivider?: boolean;
   onReply: (item: StoredMessage) => void;
   onOpenActions: (item: StoredMessage) => void;
   onOpenMedia: (item: StoredMessage) => void;
@@ -39,6 +67,8 @@ interface SwipeableMessageBubbleProps {
 
 export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble({
   item,
+  highlighted = false,
+  showUnreadDivider = false,
   onReply,
   onOpenActions,
   onOpenMedia,
@@ -50,20 +80,31 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   const isVideo = item.mediaKind === 'video';
   const isAudio = item.mediaKind === 'audio';
   const hasFailedDownload =
-    !hasMedia && (item.mediaState === 'failed' || item.mediaState === 'expired' || item.mediaState === 'pending');
+    !hasMedia &&
+    (item.mediaState === 'failed' || item.mediaState === 'expired' || item.mediaState === 'pending');
+
   const [imgFailed, setImgFailed] = useState(false);
   useEffect(() => {
     setImgFailed(false);
   }, [item.mediaId]);
+
   const { uri: displayUri, failed: decryptFailed } = useDecryptedMediaUri(
     hasMedia && !isVideo && !isAudio ? item.mediaId : null,
     'photo',
   );
 
+  const reactionSummary = useMemo(() => {
+    const map = parseReactionsMap(item.reactionsJson);
+    const counts = new Map<string, number>();
+    for (const emoji of Object.values(map)) {
+      counts.set(emoji, (counts.get(emoji) ?? 0) + 1);
+    }
+    return Array.from(counts.entries());
+  }, [item.reactionsJson]);
+
   const tx = useRef(new Animated.Value(0)).current;
   const triggeredRef = useRef(false);
 
-  // Native-thread gesture claims rightward swipe BEFORE Android ViewPager2 steals it into Snap tab
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
@@ -94,9 +135,7 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
           if (shouldReply) onReply(item);
         })
         .onFinalize(() => {
-          if (triggeredRef.current) {
-            triggeredRef.current = false;
-          }
+          if (triggeredRef.current) triggeredRef.current = false;
           Animated.spring(tx, {
             toValue: 0,
             useNativeDriver: true,
@@ -119,149 +158,202 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   });
 
   return (
-    <View style={styles.outer}>
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          styles.replyHint,
-          { opacity: iconOpacity, transform: [{ scale: iconScale }] },
-        ]}
-      >
-        <CornerUpLeft size={16} color={colors.textPrimary} />
-      </Animated.View>
+    <View>
+      {showUnreadDivider && (
+        <View style={styles.unreadDivider}>
+          <View style={styles.unreadLine} />
+          <Text style={styles.unreadText}>Unread messages</Text>
+          <View style={styles.unreadLine} />
+        </View>
+      )}
 
-      <GestureDetector gesture={panGesture}>
+      <View style={styles.outer}>
         <Animated.View
+          pointerEvents="none"
           style={[
-            styles.bubbleRow,
-            isSent ? styles.rowEnd : styles.rowStart,
-            { transform: [{ translateX: tx }] },
+            styles.replyHint,
+            { opacity: iconOpacity, transform: [{ scale: iconScale }] },
           ]}
         >
-          <Pressable
-            onLongPress={() => {
-              Haptics.selectionAsync().catch(() => {});
-              onOpenActions(item);
-            }}
-            delayLongPress={240}
+          <CornerUpLeft size={16} color={colors.textPrimary} />
+        </Animated.View>
+
+        <GestureDetector gesture={panGesture}>
+          <Animated.View
             style={[
-              styles.bubble,
-              isSent ? styles.bubbleSent : styles.bubbleReceived,
-              (hasMedia || hasFailedDownload) && styles.mediaBubble,
+              styles.bubbleRow,
+              isSent ? styles.rowEnd : styles.rowStart,
+              { transform: [{ translateX: tx }] },
             ]}
           >
-            {item.replyPreview && (
-              <View style={styles.replyQuote}>
-                <Text style={styles.replyQuoteText} numberOfLines={1}>
-                  {item.replyPreview}
-                </Text>
-              </View>
-            )}
-
-            {hasFailedDownload ? (
+            <View style={styles.bubbleColumn}>
               <Pressable
-                onPress={() => {
-                  if (item.mediaState === 'failed' && onRetryDownload) onRetryDownload(item);
+                onLongPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  onOpenActions(item);
                 }}
-                style={styles.missingBox}
+                delayLongPress={240}
+                style={[
+                  styles.bubble,
+                  isSent ? styles.bubbleSent : styles.bubbleReceived,
+                  (hasMedia || hasFailedDownload) && styles.mediaBubble,
+                  highlighted && styles.bubbleHighlighted,
+                ]}
               >
-                {item.mediaState === 'pending' ? (
-                  <>
-                    <ActivityIndicator size="small" color={colors.textPrimary} />
-                    <Text style={styles.videoLabel}>Downloading...</Text>
-                  </>
-                ) : item.mediaState === 'expired' ? (
-                  <>
-                    <ImageOff size={20} color={colors.textSecondary} />
-                    <Text style={styles.videoLabel}>Media expired</Text>
-                  </>
-                ) : (
-                  <>
-                    <RotateCw size={20} color={colors.textPrimary} />
-                    <Text style={styles.videoLabel}>Tap to retry download</Text>
-                  </>
-                )}
-              </Pressable>
-            ) : hasMedia && item.mediaId ? (
-              isAudio ? (
-                <VoiceNoteBubble uri={item.mediaId} label={item.text} />
-              ) : (
-                <Pressable
-                  onPress={() => !imgFailed && !decryptFailed && onOpenMedia(item)}
-                  onLongPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    onOpenActions(item);
-                  }}
-                  delayLongPress={240}
-                  style={styles.mediaPreviewBox}
-                >
-                  {isVideo ? (
-                    <View style={styles.videoTile}>
-                      <View style={styles.playCircle}>
-                        <Play size={22} color={colors.accentText} fill={colors.accentText} />
-                      </View>
-                      <Text style={styles.videoLabel}>Tap to play video</Text>
-                    </View>
-                  ) : imgFailed || decryptFailed ? (
-                    <View style={styles.missingBox}>
-                      <ImageOff size={22} color={colors.textSecondary} />
-                      <Text style={styles.videoLabel}>Media removed</Text>
-                    </View>
-                  ) : !displayUri ? (
-                    <View style={styles.missingBox}>
-                      <ActivityIndicator size="small" color={colors.textSecondary} />
-                    </View>
-                  ) : (
-                    <Image
-                      source={{ uri: displayUri }}
-                      style={styles.photoThumb}
-                      resizeMode="cover"
-                      fadeDuration={0}
-                      onError={() => setImgFailed(true)}
-                    />
-                  )}
-                </Pressable>
-              )
-            ) : (
-              <Text style={styles.msgText}>{item.text}</Text>
-            )}
+                {item.isMoment && item.expiresAt ? (
+                  <View style={styles.momentBadge}>
+                    <Clock size={10} color={colors.warning} />
+                    <Text style={styles.momentBadgeText}>
+                      24h moment · {formatMomentLeft(item.expiresAt)}
+                    </Text>
+                  </View>
+                ) : null}
 
-            <View style={styles.msgFooter}>
-              {item.starred && (
-                <Star size={10} color={colors.warning} fill={colors.warning} />
-              )}
-              {item.editedAt != null && <Text style={styles.editedTag}>edited</Text>}
-              {isSent && (item.status === 'failed' || item.status === 'pending') && (
-                <Pressable onPress={() => onRetry(item)} hitSlop={10} style={styles.retryBtn}>
-                  <RotateCw
-                    size={12}
-                    color={item.status === 'failed' ? colors.danger : colors.textMuted}
-                  />
-                </Pressable>
-              )}
-              <Text style={styles.msgTime}>{formatMsgTime(item.createdAt)}</Text>
-              {isSent &&
-                (item.status === 'read' || item.status === 'delivered' ? (
-                  <CheckCheck
-                    size={12}
-                    color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
-                  />
-                ) : item.status === 'sent' ? (
-                  <Check size={12} color={colors.textSecondary} />
-                ) : item.status === 'pending' ? (
-                  <Clock size={11} color={colors.textMuted} />
+                {item.replyPreview && (
+                  <View style={styles.replyQuote}>
+                    <Text style={styles.replyQuoteText} numberOfLines={2}>
+                      {item.replyPreview}
+                    </Text>
+                  </View>
+                )}
+
+                {hasFailedDownload ? (
+                  <Pressable
+                    onPress={() => {
+                      if (item.mediaState === 'failed' && onRetryDownload) onRetryDownload(item);
+                    }}
+                    style={styles.missingBox}
+                  >
+                    {item.mediaState === 'pending' ? (
+                      <>
+                        <ActivityIndicator size="small" color={colors.textPrimary} />
+                        <Text style={styles.videoLabel}>Downloading...</Text>
+                      </>
+                    ) : item.mediaState === 'expired' ? (
+                      <>
+                        <ImageOff size={20} color={colors.textSecondary} />
+                        <Text style={styles.videoLabel}>Media expired</Text>
+                      </>
+                    ) : (
+                      <>
+                        <RotateCw size={20} color={colors.textPrimary} />
+                        <Text style={styles.videoLabel}>Tap to retry download</Text>
+                      </>
+                    )}
+                  </Pressable>
+                ) : hasMedia && item.mediaId ? (
+                  isAudio ? (
+                    <VoiceNoteBubble uri={item.mediaId} label={item.text} />
+                  ) : (
+                    <Pressable
+                      onPress={() => !imgFailed && !decryptFailed && onOpenMedia(item)}
+                      onLongPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        onOpenActions(item);
+                      }}
+                      delayLongPress={240}
+                      style={styles.mediaPreviewBox}
+                    >
+                      {isVideo ? (
+                        <View style={styles.videoTile}>
+                          <View style={styles.playCircle}>
+                            <Play size={22} color={colors.accentText} fill={colors.accentText} />
+                          </View>
+                          <Text style={styles.videoLabel}>Tap to play video</Text>
+                        </View>
+                      ) : imgFailed || decryptFailed ? (
+                        <View style={styles.missingBox}>
+                          <ImageOff size={22} color={colors.textSecondary} />
+                          <Text style={styles.videoLabel}>Media removed</Text>
+                        </View>
+                      ) : !displayUri ? (
+                        <View style={styles.missingBox}>
+                          <ActivityIndicator size="small" color={colors.textSecondary} />
+                        </View>
+                      ) : (
+                        <Image
+                          source={{ uri: displayUri }}
+                          style={styles.photoThumb}
+                          resizeMode="cover"
+                          fadeDuration={0}
+                          onError={() => setImgFailed(true)}
+                        />
+                      )}
+                    </Pressable>
+                  )
                 ) : (
-                  <Check size={12} color={colors.danger} />
-                ))}
+                  <Text style={styles.msgText}>{item.text}</Text>
+                )}
+
+                <View style={styles.msgFooter}>
+                  {item.pinned && <Pin size={10} color={colors.textPrimary} />}
+                  {item.starred && (
+                    <Star size={10} color={colors.warning} fill={colors.warning} />
+                  )}
+                  {item.editedAt != null && <Text style={styles.editedTag}>edited</Text>}
+                  {isSent && (item.status === 'failed' || item.status === 'pending') && (
+                    <Pressable onPress={() => onRetry(item)} hitSlop={10} style={styles.retryBtn}>
+                      <RotateCw
+                        size={12}
+                        color={item.status === 'failed' ? colors.danger : colors.textMuted}
+                      />
+                    </Pressable>
+                  )}
+                  <Text style={styles.msgTime}>{formatMsgTime(item.createdAt)}</Text>
+                  {isSent &&
+                    (item.status === 'read' || item.status === 'delivered' ? (
+                      <CheckCheck
+                        size={12}
+                        color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
+                      />
+                    ) : item.status === 'sent' ? (
+                      <Check size={12} color={colors.textSecondary} />
+                    ) : item.status === 'pending' ? (
+                      <Clock size={11} color={colors.textMuted} />
+                    ) : (
+                      <Check size={12} color={colors.danger} />
+                    ))}
+                </View>
+              </Pressable>
+
+              {reactionSummary.length > 0 && (
+                <View style={[styles.reactionsRow, isSent ? styles.rowEnd : styles.rowStart]}>
+                  {reactionSummary.map(([emoji, count]) => (
+                    <View key={emoji} style={styles.reactionPill}>
+                      <Text style={styles.reactionText}>
+                        {emoji}
+                        {count > 1 ? ` ${count}` : ''}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              )}
             </View>
-          </Pressable>
-        </Animated.View>
-      </GestureDetector>
+          </Animated.View>
+        </GestureDetector>
+      </View>
     </View>
   );
 });
 
 const styles = StyleSheet.create({
+  unreadDivider: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginVertical: spacing.md,
+  },
+  unreadLine: {
+    flex: 1,
+    height: 1,
+    backgroundColor: colors.borderStrong,
+  },
+  unreadText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    letterSpacing: 0.4,
+  },
   outer: {
     position: 'relative',
     justifyContent: 'center',
@@ -282,6 +374,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     width: '100%',
   },
+  bubbleColumn: {
+    maxWidth: '82%',
+  },
   rowEnd: {
     justifyContent: 'flex-end',
   },
@@ -289,11 +384,14 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-start',
   },
   bubble: {
-    maxWidth: '82%',
     borderRadius: radius.md,
     paddingHorizontal: spacing.md + 2,
     paddingVertical: spacing.sm + 2,
     borderWidth: 1,
+  },
+  bubbleHighlighted: {
+    borderColor: colors.warning,
+    borderWidth: 2,
   },
   mediaBubble: {
     padding: 6,
@@ -307,6 +405,24 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgSecondary,
     borderColor: colors.border,
     borderBottomLeftRadius: radius.xs,
+  },
+  momentBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    alignSelf: 'flex-start',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    marginBottom: 4,
+    borderRadius: radius.full,
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.4)',
+  },
+  momentBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: colors.warning,
   },
   replyQuote: {
     borderLeftWidth: 2,
@@ -374,6 +490,7 @@ const styles = StyleSheet.create({
     gap: 4,
     marginTop: 4,
     paddingHorizontal: 2,
+    flexWrap: 'wrap',
   },
   editedTag: {
     fontSize: 9.5,
@@ -387,5 +504,24 @@ const styles = StyleSheet.create({
     fontSize: 10,
     color: colors.textSecondary,
     fontVariant: ['tabular-nums'],
+  },
+  reactionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 4,
+    marginTop: 3,
+    paddingHorizontal: 2,
+  },
+  reactionPill: {
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.full,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  reactionText: {
+    fontSize: 12,
+    color: colors.textPrimary,
   },
 });

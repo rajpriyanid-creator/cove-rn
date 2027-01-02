@@ -1,4 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+/**
+ * Better Vault (Features #6, #11, #12):
+ * - Shared memories pinned horizontal strip (synced E2EE to both phones)
+ * - Date-grouped thumbnail grid (Today, Yesterday, formatted date)
+ * - Filters: ALL, PHOTOS, VIDEOS, VOICE, MOMENTS, SENT, RECEIVED, SAVED, FAVOURITES
+ * - Multi-select mode (long-press any item -> batch Save / Favourite / Delete)
+ * - Swipeable full-screen viewer with Show in chat, Send to chat, Pin memory
+ * - Floating up arrow to return to top
+ * - Scroll position & filters preserved across tab switches
+ */
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -15,55 +25,73 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import {
+  ArrowUp,
   Bookmark,
+  Check,
+  Clock,
   FolderPlus,
   Heart,
   Image as ImageIcon,
   Play,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react-native';
-import { MediaViewerModal } from '../components/MediaViewerModal';
-import { persistMediaToVault } from '../core/media';
-import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
+import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
+import { compressPhotoForSend, persistMediaToVault } from '../core/media';
+import { sendSharedMemoryToggle } from '../core/session';
 import {
   deleteMediaItem,
   generateId,
+  getMessageByMediaUri,
+  getPrimaryPeer,
   listMediaItems,
   saveMediaItem,
+  setMediaSharedMemory,
   StoredMediaItem,
   toggleMediaFlag,
 } from '../core/storage';
+import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import { colors, radius, spacing } from '../theme/colors';
 
 type FilterChip =
   | 'all'
-  | 'sent'
-  | 'received'
-  | 'snap'
   | 'photo'
   | 'video'
   | 'audio'
+  | 'moment'
+  | 'sent'
+  | 'received'
   | 'saved'
-  | 'favourite'
-  | 'imported';
-
-const KIND_CHIPS: FilterChip[] = ['photo', 'video', 'audio'];
+  | 'favourite';
 
 const FILTERS: { key: FilterChip; label: string }[] = [
   { key: 'all', label: 'ALL' },
-  { key: 'sent', label: 'SENT' },
-  { key: 'received', label: 'RECEIVED' },
-  { key: 'snap', label: 'SNAPS' },
   { key: 'photo', label: 'PHOTOS' },
   { key: 'video', label: 'VIDEOS' },
-  { key: 'audio', label: 'AUDIO' },
+  { key: 'audio', label: 'VOICE' },
+  { key: 'moment', label: 'MOMENTS' },
+  { key: 'sent', label: 'SENT' },
+  { key: 'received', label: 'RECEIVED' },
   { key: 'saved', label: 'SAVED' },
   { key: 'favourite', label: 'FAVOURITES' },
-  { key: 'imported', label: 'IMPORTED' },
 ];
+
+type VaultRow =
+  | { type: 'header'; key: string; label: string }
+  | { type: 'pair'; key: string; items: StoredMediaItem[] };
+
+function dateGroupLabel(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return 'Today';
+  const y = new Date(now);
+  y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+}
 
 const VaultPhotoThumb = React.memo(function VaultPhotoThumb({ uri }: { uri: string }) {
   const { uri: resolved } = useDecryptedMediaUri(uri, 'photo');
@@ -71,63 +99,141 @@ const VaultPhotoThumb = React.memo(function VaultPhotoThumb({ uri }: { uri: stri
   return <Image source={{ uri: resolved }} style={styles.thumb} resizeMode="cover" fadeDuration={0} />;
 });
 
-export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
+export function VaultScreen({
+  refreshToken = 0,
+  onShowInChat,
+  onSendToChat,
+}: {
+  refreshToken?: number;
+  onShowInChat?: (messageId: string) => void;
+  onSendToChat?: (uri: string, kind: 'photo' | 'video') => void;
+}) {
   const insets = useSafeAreaInsets();
+  const listRef = useRef<FlatList<VaultRow> | null>(null);
   const [items, setItems] = useState<StoredMediaItem[]>([]);
   const [query, setQuery] = useState('');
-  const [activeFilters, setActiveFilters] = useState<FilterChip[]>(['all']);
-  const [selected, setSelected] = useState<StoredMediaItem | null>(null);
+  const [activeFilter, setActiveFilter] = useState<FilterChip>('all');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [showUpArrow, setShowUpArrow] = useState(false);
+
+  const selecting = selectedIds.size > 0;
 
   const loadVault = useCallback(async () => {
     const data = await listMediaItems();
     setItems(data);
-    setSelected((prev) => (prev ? data.find((d) => d.id === prev.id) ?? null : null));
   }, []);
 
   useEffect(() => {
     loadVault();
   }, [loadVault, refreshToken]);
 
-  const toggleFilter = (key: FilterChip) => {
-    Haptics.selectionAsync().catch(() => {});
-    if (key === 'all') {
-      setActiveFilters(['all']);
-      return;
-    }
-    setActiveFilters((prev) => {
-      const next = prev.filter((f) => f !== 'all');
-      if (next.includes(key)) {
-        const removed = next.filter((f) => f !== key);
-        return removed.length === 0 ? ['all'] : removed;
+  const memories = useMemo(
+    () => items.filter((i) => i.isSharedMemory && !i.isMoment && i.kind === 'photo'),
+    [items],
+  );
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items.filter((item) => {
+      if (q && !item.title.toLowerCase().includes(q)) return false;
+      if (activeFilter === 'all') return true;
+      if (activeFilter === 'photo') return item.kind === 'photo';
+      if (activeFilter === 'video') return item.kind === 'video';
+      if (activeFilter === 'audio') return item.kind === 'audio';
+      if (activeFilter === 'moment') return Boolean(item.isMoment);
+      if (activeFilter === 'sent') return item.direction === 'sent';
+      if (activeFilter === 'received') return item.direction === 'received';
+      if (activeFilter === 'saved') return item.saved;
+      if (activeFilter === 'favourite') return item.favourite;
+      return true;
+    });
+  }, [items, query, activeFilter]);
+
+  const groupedRows = useMemo<VaultRow[]>(() => {
+    const rows: VaultRow[] = [];
+    let currentLabel = '';
+    let bucket: StoredMediaItem[] = [];
+
+    const flush = () => {
+      for (let i = 0; i < bucket.length; i += 2) {
+        const pair = bucket.slice(i, i + 2);
+        rows.push({
+          type: 'pair',
+          key: `pair_${currentLabel}_${pair[0].id}`,
+          items: pair,
+        });
       }
-      // Make SENT and RECEIVED mutually exclusive for clarity
-      if (key === 'sent') return [...next.filter((f) => f !== 'received'), 'sent'];
-      if (key === 'received') return [...next.filter((f) => f !== 'sent'), 'received'];
-      return [...next, key];
+      bucket = [];
+    };
+
+    for (const item of filtered) {
+      const label = dateGroupLabel(item.createdAt);
+      if (label !== currentLabel) {
+        if (bucket.length > 0) flush();
+        currentLabel = label;
+        rows.push({ type: 'header', key: `hdr_${label}`, label });
+      }
+      bucket.push(item);
+    }
+    if (bucket.length > 0) flush();
+    return rows;
+  }, [filtered]);
+
+  const viewerItems = useMemo<ViewerMediaPayload[]>(
+    () =>
+      filtered.map((item) => ({
+        id: item.id,
+        uri: item.uri,
+        kind: item.kind,
+        title: item.title,
+        saved: item.saved,
+        favourite: item.favourite,
+        isMoment: item.isMoment,
+        isSharedMemory: item.isSharedMemory,
+        messageId: item.messageId,
+      })),
+    [filtered],
+  );
+
+  const toggleSelect = (id: string) => {
+    Haptics.selectionAsync().catch(() => {});
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
     });
   };
 
-  // Fixed filter logic: OR across media kinds (PHOTO/VIDEO/AUDIO), AND across attributes/directions
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const selectedKinds = activeFilters.filter((f) => KIND_CHIPS.includes(f));
-    const attrFilters = activeFilters.filter((f) => f !== 'all' && !KIND_CHIPS.includes(f));
+  const handleBatchFlag = async (flag: 'saved' | 'favourite') => {
+    const ids = Array.from(selectedIds);
+    for (const id of ids) {
+      const item = items.find((i) => i.id === id);
+      if (flag === 'saved' && item?.isMoment) continue;
+      await toggleMediaFlag(id, flag, true);
+    }
+    setSelectedIds(new Set());
+    await loadVault();
+  };
 
-    return items.filter((item) => {
-      if (q && !item.title.toLowerCase().includes(q)) return false;
-      if (activeFilters.includes('all')) return true;
-      if (selectedKinds.length > 0 && !selectedKinds.includes(item.kind)) return false;
-      return attrFilters.every((f) => {
-        if (f === 'sent') return item.direction === 'sent';
-        if (f === 'received') return item.direction === 'received';
-        if (f === 'snap') return item.source === 'snap';
-        if (f === 'saved') return item.saved;
-        if (f === 'favourite') return item.favourite;
-        if (f === 'imported') return item.source === 'imported';
-        return true;
-      });
-    });
-  }, [items, query, activeFilters]);
+  const handleBatchDelete = () => {
+    const ids = Array.from(selectedIds);
+    Alert.alert('Delete selected', `Delete ${ids.length} item(s) from your Vault?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          for (const id of ids) {
+            await deleteMediaItem(id);
+          }
+          setSelectedIds(new Set());
+          await loadVault();
+        },
+      },
+    ]);
+  };
 
   const addFromGallery = async () => {
     try {
@@ -139,15 +245,15 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images', 'videos'],
         allowsMultipleSelection: true,
-        quality: 0.85,
+        quality: 0.8,
       });
       if (res.canceled) return;
-
       for (const asset of res.assets) {
         const id = await generateId('media');
         const kind = asset.type === 'video' ? 'video' : 'photo';
         const mimeType = asset.mimeType || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
-        const persisted = await persistMediaToVault(asset.uri, id, kind, mimeType);
+        const src = kind === 'photo' ? await compressPhotoForSend(asset.uri) : asset.uri;
+        const persisted = await persistMediaToVault(src, id, kind, mimeType);
         await saveMediaItem({
           id,
           kind,
@@ -165,7 +271,7 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
       }
       await loadVault();
     } catch (err) {
-      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import selected media.');
+      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import media.');
     }
   };
 
@@ -177,7 +283,6 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
         copyToCacheDirectory: true,
       });
       if (res.canceled) return;
-
       for (const file of res.assets) {
         const id = await generateId('media');
         const mime = file.mimeType || '';
@@ -186,7 +291,8 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
           : mime.startsWith('audio')
             ? 'audio'
             : 'photo';
-        const persisted = await persistMediaToVault(file.uri, id, kind, mime);
+        const src = kind === 'photo' ? await compressPhotoForSend(file.uri) : file.uri;
+        const persisted = await persistMediaToVault(src, id, kind, mime);
         await saveMediaItem({
           id,
           kind,
@@ -204,135 +310,180 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
       }
       await loadVault();
     } catch (err) {
-      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import selected file.');
+      Alert.alert('Import failed', err instanceof Error ? err.message : 'Could not import file.');
     }
   };
 
-  // Optimistic in-memory update avoids reloading entire Vault table on every tap
-  const handleToggleFlag = useCallback(async (item: StoredMediaItem, flag: 'saved' | 'favourite') => {
+  const handleToggleFlag = useCallback(async (item: ViewerMediaPayload, flag: 'saved' | 'favourite') => {
+    if (!item.id) return;
+    if (flag === 'saved' && item.isMoment) {
+      Alert.alert('24h moment', 'Moments disappear after 24 hours and cannot be saved.');
+      return;
+    }
     const nextVal = !item[flag];
     await Haptics.selectionAsync().catch(() => {});
     setItems((prev) => prev.map((x) => (x.id === item.id ? { ...x, [flag]: nextVal } : x)));
-    setSelected((prev) => (prev && prev.id === item.id ? { ...prev, [flag]: nextVal } : prev));
     await toggleMediaFlag(item.id, flag, nextVal);
   }, []);
 
-  const handleDelete = useCallback(
-    (item: StoredMediaItem) => {
-      Alert.alert('Remove item', `Delete "${item.title}" from your Vault?`, [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            await deleteMediaItem(item.id);
-            setSelected(null);
-            await loadVault();
-          },
-        },
-      ]);
-    },
-    [loadVault],
-  );
+  const handleToggleMemory = useCallback(async (payload: ViewerMediaPayload) => {
+    if (!payload.id) return;
+    const item = items.find((i) => i.id === payload.id);
+    if (!item) return;
+    if (item.isMoment) {
+      Alert.alert('24h moment', 'Moments cannot be pinned to Shared memories.');
+      return;
+    }
+    const next = !item.isSharedMemory;
+    const res = await setMediaSharedMemory(item.id, next);
+    if (!res.ok) {
+      Alert.alert('Cannot pin', res.error || 'Try again');
+      return;
+    }
+    setItems((prev) => prev.map((x) => (x.id === item.id ? { ...x, isSharedMemory: next } : x)));
+    const peer = await getPrimaryPeer();
+    if (peer) {
+      sendSharedMemoryToggle(peer, { ...item, isSharedMemory: next }, next).catch(() => {});
+    }
+  }, [items]);
 
-  const renderItem = useCallback(
-    ({ item }: { item: StoredMediaItem }) => (
-      <View style={styles.card}>
-        <Pressable onPress={() => setSelected(item)} style={styles.thumbWrap}>
+  const handleShowInChat = useCallback(async (payload: ViewerMediaPayload) => {
+    setViewerIndex(null);
+    let msgId = payload.messageId ?? null;
+    if (!msgId) {
+      const m = await getMessageByMediaUri(payload.uri);
+      msgId = m?.id ?? null;
+    }
+    if (!msgId) {
+      Alert.alert('Not in chat', 'This item was imported directly into your Vault.');
+      return;
+    }
+    onShowInChat?.(msgId);
+  }, [onShowInChat]);
+
+  const handleSendToChat = useCallback((payload: ViewerMediaPayload) => {
+    if (payload.kind === 'audio') {
+      Alert.alert('Audio', 'Send voice notes directly from the Chat screen.');
+      return;
+    }
+    setViewerIndex(null);
+    onSendToChat?.(payload.uri, payload.kind);
+  }, [onSendToChat]);
+
+  const handleDeleteOne = useCallback((payload: ViewerMediaPayload) => {
+    if (!payload.id) return;
+    Alert.alert('Remove item', `Delete "${payload.title || 'item'}" from your Vault?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          await deleteMediaItem(payload.id!);
+          setViewerIndex(null);
+          await loadVault();
+        },
+      },
+    ]);
+  }, [loadVault]);
+
+  const renderCard = (item: StoredMediaItem) => {
+    const isSelected = selectedIds.has(item.id);
+    const idx = filtered.findIndex((f) => f.id === item.id);
+    return (
+      <Pressable
+        key={item.id}
+        onPress={() => {
+          if (selecting) toggleSelect(item.id);
+          else if (idx >= 0) setViewerIndex(idx);
+        }}
+        onLongPress={() => toggleSelect(item.id)}
+        delayLongPress={240}
+        style={[styles.card, isSelected && styles.cardSelected]}
+      >
+        <View style={styles.thumbWrap}>
           {item.kind === 'photo' ? (
             <VaultPhotoThumb uri={item.uri} />
           ) : (
             <View style={styles.mediaIconFill}>
-              {item.kind === 'video' ? (
-                <View style={styles.playOverlay}>
-                  <Play size={22} color={colors.accentText} fill={colors.accentText} />
-                </View>
-              ) : (
-                <View style={styles.audioTile}>
-                  <View style={styles.playOverlay}>
-                    <Play size={18} color={colors.accentText} fill={colors.accentText} />
-                  </View>
-                  <Text style={styles.audioTag}>AUDIO</Text>
-                </View>
-              )}
+              <View style={styles.playOverlay}>
+                <Play size={20} color={colors.accentText} fill={colors.accentText} />
+              </View>
+              {item.kind === 'audio' && <Text style={styles.audioTag}>VOICE</Text>}
             </View>
           )}
-          {item.direction !== 'local' && (
+          {item.isMoment ? (
+            <View style={[styles.dirBadge, styles.momentBadge]}>
+              <Clock size={9} color={colors.warning} />
+              <Text style={[styles.dirBadgeText, { color: colors.warning }]}>24H</Text>
+            </View>
+          ) : item.direction !== 'local' ? (
             <View style={styles.dirBadge}>
               <Text style={styles.dirBadgeText}>
                 {item.direction === 'sent' ? 'SENT' : 'RECV'}
               </Text>
             </View>
+          ) : null}
+          {item.isSharedMemory && (
+            <View style={styles.memDot}>
+              <Sparkles size={10} color={colors.warning} />
+            </View>
           )}
-        </Pressable>
-
+          {isSelected && (
+            <View style={styles.checkBadge}>
+              <Check size={13} color={colors.accentText} />
+            </View>
+          )}
+        </View>
         <Text style={styles.cardTitle} numberOfLines={1}>
           {item.title}
         </Text>
-
-        <View style={styles.cardActions}>
-          <Pressable
-            onPress={() => handleToggleFlag(item, 'saved')}
-            style={styles.cardIconBtn}
-            accessibilityLabel="Toggle saved"
-          >
-            <Bookmark
-              size={14}
-              color={item.saved ? colors.textPrimary : colors.textSecondary}
-              fill={item.saved ? colors.textPrimary : 'transparent'}
-            />
-          </Pressable>
-          <Pressable
-            onPress={() => handleToggleFlag(item, 'favourite')}
-            style={styles.cardIconBtn}
-            accessibilityLabel="Toggle favourite"
-          >
-            <Heart
-              size={14}
-              color={item.favourite ? colors.textPrimary : colors.textSecondary}
-              fill={item.favourite ? colors.textPrimary : 'transparent'}
-            />
-          </Pressable>
-          <Pressable
-            onPress={() => handleDelete(item)}
-            style={styles.cardIconBtn}
-            accessibilityLabel="Delete item"
-          >
-            <Trash2 size={14} color={colors.textSecondary} />
-          </Pressable>
-        </View>
-      </View>
-    ),
-    [handleToggleFlag, handleDelete],
-  );
-
-  const isFiltered = !activeFilters.includes('all') || query.trim().length > 0;
+      </Pressable>
+    );
+  };
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
       <View style={styles.header}>
-        <View>
-          <Text style={styles.title}>Vault</Text>
-          <Text style={styles.subtitle}>
-            {isFiltered ? `${filtered.length} of ${items.length} items` : `${items.length} items`}
-          </Text>
-        </View>
-        <View style={styles.headerBtns}>
-          <Pressable
-            onPress={importFile}
-            style={({ pressed }) => [styles.headerBtn, pressed && styles.pressed]}
-            accessibilityLabel="Import files"
-          >
-            <FolderPlus size={17} color={colors.textPrimary} />
-          </Pressable>
-          <Pressable
-            onPress={addFromGallery}
-            style={({ pressed }) => [styles.headerBtn, styles.headerBtnPrimary, pressed && styles.pressed]}
-            accessibilityLabel="Add from gallery"
-          >
-            <Plus size={17} color={colors.accentText} />
-          </Pressable>
-        </View>
+        {selecting ? (
+          <>
+            <View style={styles.selLeft}>
+              <Pressable onPress={() => setSelectedIds(new Set())} hitSlop={8}>
+                <X size={20} color={colors.textPrimary} />
+              </Pressable>
+              <Text style={styles.title}>{selectedIds.size} selected</Text>
+            </View>
+            <View style={styles.headerBtns}>
+              <Pressable onPress={() => handleBatchFlag('saved')} style={styles.headerBtn}>
+                <Bookmark size={16} color={colors.textPrimary} />
+              </Pressable>
+              <Pressable onPress={() => handleBatchFlag('favourite')} style={styles.headerBtn}>
+                <Heart size={16} color={colors.textPrimary} />
+              </Pressable>
+              <Pressable onPress={handleBatchDelete} style={styles.headerBtn}>
+                <Trash2 size={16} color={colors.danger} />
+              </Pressable>
+            </View>
+          </>
+        ) : (
+          <>
+            <View>
+              <Text style={styles.title}>Vault</Text>
+              <Text style={styles.subtitle}>{filtered.length} items</Text>
+            </View>
+            <View style={styles.headerBtns}>
+              <Pressable onPress={importFile} style={styles.headerBtn} accessibilityLabel="Import files">
+                <FolderPlus size={17} color={colors.textPrimary} />
+              </Pressable>
+              <Pressable
+                onPress={addFromGallery}
+                style={[styles.headerBtn, styles.headerBtnPrimary]}
+                accessibilityLabel="Add from gallery"
+              >
+                <Plus size={17} color={colors.accentText} />
+              </Pressable>
+            </View>
+          </>
+        )}
       </View>
 
       <View style={styles.searchWrap}>
@@ -340,12 +491,12 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Search Vault media..."
+          placeholder="Search Vault..."
           placeholderTextColor={colors.textMuted}
           style={styles.searchInput}
         />
         {query.length > 0 && (
-          <Pressable onPress={() => setQuery('')} hitSlop={8} accessibilityLabel="Clear search">
+          <Pressable onPress={() => setQuery('')} hitSlop={8}>
             <X size={15} color={colors.textSecondary} />
           </Pressable>
         )}
@@ -358,65 +509,95 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
         contentContainerStyle={styles.filterContent}
       >
         {FILTERS.map((f) => {
-          const active = activeFilters.includes(f.key);
+          const active = activeFilter === f.key;
           return (
             <Pressable
               key={f.key}
-              onPress={() => toggleFilter(f.key)}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setActiveFilter(f.key);
+              }}
               style={[styles.chip, active && styles.chipActive]}
             >
-              <Text style={[styles.chipText, active && styles.chipTextActive]}>
-                {f.label}
-              </Text>
+              <Text style={[styles.chipText, active && styles.chipTextActive]}>{f.label}</Text>
             </Pressable>
           );
         })}
       </ScrollView>
 
       <FlatList
-        data={filtered}
-        keyExtractor={(item) => item.id}
-        renderItem={renderItem}
-        numColumns={2}
+        ref={listRef}
+        data={groupedRows}
+        keyExtractor={(r) => r.key}
         removeClippedSubviews
-        initialNumToRender={10}
-        maxToRenderPerBatch={8}
-        windowSize={7}
-        columnWrapperStyle={styles.row}
-        contentContainerStyle={filtered.length === 0 ? styles.emptyContainer : styles.grid}
+        onScroll={(e) => setShowUpArrow(e.nativeEvent.contentOffset.y > 420)}
+        scrollEventThrottle={120}
+        contentContainerStyle={groupedRows.length === 0 ? styles.emptyContainer : styles.grid}
+        ListHeaderComponent={
+          memories.length > 0 ? (
+            <View style={styles.memoriesBox}>
+              <View style={styles.memHeader}>
+                <Sparkles size={13} color={colors.warning} />
+                <Text style={styles.memTitle}>SHARED MEMORIES</Text>
+              </View>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.memStrip}>
+                {memories.map((m) => (
+                  <Pressable
+                    key={m.id}
+                    onPress={() => {
+                      const idx = filtered.findIndex((f) => f.id === m.id);
+                      if (idx >= 0) setViewerIndex(idx);
+                    }}
+                    style={styles.memThumbWrap}
+                  >
+                    <VaultPhotoThumb uri={m.uri} />
+                  </Pressable>
+                ))}
+              </ScrollView>
+            </View>
+          ) : null
+        }
+        renderItem={({ item: row }) =>
+          row.type === 'header' ? (
+            <Text style={styles.dateHeader}>{row.label}</Text>
+          ) : (
+            <View style={styles.row}>{row.items.map(renderCard)}</View>
+          )
+        }
         ListEmptyComponent={
           <View style={styles.emptyCard}>
             <View style={styles.emptyIcon}>
               <ImageIcon size={24} color={colors.textPrimary} />
             </View>
-            <Text style={styles.emptyTitle}>
-              {isFiltered ? 'No matching media' : 'Vault is empty'}
-            </Text>
+            <Text style={styles.emptyTitle}>No matching media</Text>
             <Text style={styles.emptyBody}>
-              {isFiltered
-                ? 'Try clearing search or switching filters.'
-                : 'Save captures from Snap or import photos, videos, and audio files.'}
+              Capture Snaps, save moments, or import photos, videos, and voice notes.
             </Text>
           </View>
         }
       />
 
+      {showUpArrow && (
+        <Pressable
+          onPress={() => listRef.current?.scrollToOffset({ offset: 0, animated: true })}
+          style={styles.upArrowBtn}
+          accessibilityLabel="Scroll to top"
+        >
+          <ArrowUp size={18} color={colors.accentText} />
+        </Pressable>
+      )}
+
       <MediaViewerModal
-        media={
-          selected
-            ? {
-                uri: selected.uri,
-                kind: selected.kind,
-                title: selected.title,
-                saved: selected.saved,
-                favourite: selected.favourite,
-              }
-            : null
-        }
-        onClose={() => setSelected(null)}
-        onToggleSaved={selected ? () => handleToggleFlag(selected, 'saved') : undefined}
-        onToggleFavourite={selected ? () => handleToggleFlag(selected, 'favourite') : undefined}
-        onDelete={selected ? () => handleDelete(selected) : undefined}
+        media={viewerIndex !== null ? viewerItems[viewerIndex] ?? null : null}
+        items={viewerItems}
+        initialIndex={viewerIndex ?? 0}
+        onClose={() => setViewerIndex(null)}
+        onToggleSaved={(item) => handleToggleFlag(item, 'saved')}
+        onToggleFavourite={(item) => handleToggleFlag(item, 'favourite')}
+        onToggleMemory={handleToggleMemory}
+        onShowInChat={onShowInChat ? handleShowInChat : undefined}
+        onSendToChat={onSendToChat ? handleSendToChat : undefined}
+        onDelete={handleDeleteOne}
       />
     </View>
   );
@@ -436,6 +617,11 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgSecondary,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
+  },
+  selLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
   },
   title: {
     fontSize: 20,
@@ -481,7 +667,7 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
-    height: 40,
+    minHeight: 40,
     color: colors.textPrimary,
     fontSize: 13,
   },
@@ -517,11 +703,54 @@ const styles = StyleSheet.create({
   chipTextActive: {
     color: colors.accentText,
   },
+  memoriesBox: {
+    marginBottom: spacing.md,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.lg,
+    paddingVertical: spacing.sm + 2,
+  },
+  memHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  memTitle: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    color: colors.warning,
+  },
+  memStrip: {
+    paddingHorizontal: spacing.md,
+    gap: spacing.sm,
+  },
+  memThumbWrap: {
+    width: 78,
+    height: 78,
+    borderRadius: radius.md,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  dateHeader: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textSecondary,
+    letterSpacing: 0.3,
+    marginTop: spacing.sm,
+    marginBottom: spacing.xs,
+  },
   grid: {
     padding: spacing.lg,
-    gap: spacing.md,
+    paddingBottom: 72,
+    gap: spacing.sm,
   },
   row: {
+    flexDirection: 'row',
     gap: spacing.md,
   },
   card: {
@@ -533,7 +762,11 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     overflow: 'hidden',
     padding: spacing.sm,
-    gap: spacing.sm,
+    gap: spacing.xs,
+  },
+  cardSelected: {
+    borderColor: colors.accent,
+    borderWidth: 2,
   },
   thumbWrap: {
     width: '100%',
@@ -550,6 +783,7 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: spacing.xs,
   },
   playOverlay: {
     width: 44,
@@ -558,10 +792,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  audioTile: {
-    alignItems: 'center',
-    gap: spacing.sm,
   },
   audioTag: {
     fontSize: 9,
@@ -573,6 +803,9 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 6,
     left: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
     backgroundColor: colors.overlay,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -580,27 +813,50 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
   },
+  momentBadge: {
+    borderColor: 'rgba(245, 158, 11, 0.5)',
+  },
   dirBadgeText: {
     fontSize: 8,
     fontWeight: '700',
     color: colors.textPrimary,
     letterSpacing: 0.6,
   },
+  memDot: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    backgroundColor: colors.overlay,
+    borderRadius: radius.full,
+    padding: 4,
+  },
+  checkBadge: {
+    position: 'absolute',
+    bottom: 6,
+    right: 6,
+    width: 24,
+    height: 24,
+    borderRadius: radius.full,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   cardTitle: {
     fontSize: 12,
     fontWeight: '600',
     color: colors.textPrimary,
   },
-  cardActions: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    paddingTop: spacing.xs,
-  },
-  cardIconBtn: {
-    padding: 6,
-    borderRadius: radius.xs,
+  upArrowBtn: {
+    position: 'absolute',
+    right: spacing.lg,
+    bottom: spacing.lg,
+    width: 42,
+    height: 42,
+    borderRadius: radius.full,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 4,
   },
   emptyContainer: {
     flexGrow: 1,
@@ -618,7 +874,7 @@ const styles = StyleSheet.create({
   emptyIcon: {
     width: 50,
     height: 50,
-    borderRadius: radius.sm,
+    borderRadius: radius.full,
     backgroundColor: colors.bgSecondary,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -637,8 +893,5 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginTop: spacing.xs,
     lineHeight: 18,
-  },
-  pressed: {
-    opacity: 0.78,
   },
 });

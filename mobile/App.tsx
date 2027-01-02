@@ -24,6 +24,7 @@ import {
   Phone,
   User,
 } from 'lucide-react-native';
+import { AppLockGate } from './src/components/AppLockGate';
 import { CallOverlayHost } from './src/components/CallOverlay';
 import { cleanupOrphanedTempFiles, wipeViewCache } from './src/core/media';
 import {
@@ -40,6 +41,7 @@ import {
   processIncomingEnvelope,
   recoverFromAuthError,
   resetSessionCryptoCaches,
+  runMomentExpirySweep,
   sendEncryptedCallSignal,
   syncPendingEnvelopes,
   syncPushTokenToRelay,
@@ -164,9 +166,11 @@ function CoveNavigator() {
     kind: 'photo' | 'video';
     isMoment?: boolean;
   } | null>(null);
+  const [jumpToMessageId, setJumpToMessageId] = useState<string | null>(null);
 
   const handleSavedToVault = useCallback(() => setVaultRefresh((n) => n + 1), []);
   const handleConsumePendingSnap = useCallback(() => setPendingSnap(null), []);
+  const handleConsumeJumpMessage = useCallback(() => setJumpToMessageId(null), []);
   const handleProfileChanged = useCallback(() => setProfileVersion((n) => n + 1), []);
   const handleCallEnded = useCallback(() => setCallsRefresh((n) => n + 1), []);
   const handlePeerChanged = useCallback((p: PairedPeer | null) => {
@@ -178,12 +182,27 @@ function CoveNavigator() {
     webrtcCallManager.setSignalSender(sendEncryptedCallSignal);
     wipeViewCache().catch(() => {});
     cleanupOrphanedTempFiles().catch(() => {});
+    runMomentExpirySweep().then((purged) => {
+      if (purged) {
+        setChatRefresh((n) => n + 1);
+        setVaultRefresh((n) => n + 1);
+      }
+    });
+    const momentTimer = setInterval(() => {
+      runMomentExpirySweep().then((purged) => {
+        if (purged) {
+          setChatRefresh((n) => n + 1);
+          setVaultRefresh((n) => n + 1);
+        }
+      });
+    }, 60_000);
     migratePlaintextVaultFiles().then((changed) => {
       if (changed) {
         setVaultRefresh((n) => n + 1);
         setChatRefresh((n) => n + 1);
       }
     });
+    return () => clearInterval(momentTimer);
   }, []);
 
   useEffect(() => {
@@ -206,6 +225,12 @@ function CoveNavigator() {
   useEffect(() => {
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
+        runMomentExpirySweep().then((purged) => {
+          if (purged) {
+            setChatRefresh((n) => n + 1);
+            setVaultRefresh((n) => n + 1);
+          }
+        });
         relayClient.forceReconnect();
         syncPendingEnvelopes().then((res) => {
           if (res.chatChanged) setChatRefresh((n) => n + 1);
@@ -300,55 +325,71 @@ function CoveNavigator() {
   }, []);
 
   return (
-    <View style={styles.root}>
-      <Tab.Navigator
-        initialRouteName="Chat"
-        tabBarPosition="bottom"
-        tabBar={renderTabBar}
-        screenOptions={{
-          swipeEnabled: true,
-          lazy: true,
-          animationEnabled: false,
-        }}
-      >
-        <Tab.Screen name="Calls">
-          {() => <CallsScreen refreshToken={callsRefresh} />}
-        </Tab.Screen>
-        <Tab.Screen name="Snap">
-          {({ navigation }) => (
-            <SnapScreen
-              onSavedToVault={handleSavedToVault}
-              onSendToChat={(uri, kind, isMoment) => {
-                setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment });
-                setVaultRefresh((n) => n + 1);
-                navigation.navigate('Chat');
-              }}
-            />
-          )}
-        </Tab.Screen>
-        <Tab.Screen name="Chat">
-          {({ navigation }) => (
-            <ChatScreen
-              onOpenSnap={() => navigation.navigate('Snap')}
-              pendingSnap={pendingSnap}
-              onConsumePendingSnap={handleConsumePendingSnap}
-              profileVersion={profileVersion}
-              refreshToken={chatRefresh}
-              onPeerChanged={handlePeerChanged}
-              onMediaChanged={handleSavedToVault}
-            />
-          )}
-        </Tab.Screen>
-        <Tab.Screen name="Vault">
-          {() => <VaultScreen refreshToken={vaultRefresh} />}
-        </Tab.Screen>
-        <Tab.Screen name="Profile">
-          {() => <ProfileScreen onProfileChanged={handleProfileChanged} />}
-        </Tab.Screen>
-      </Tab.Navigator>
+    <AppLockGate versionToken={profileVersion}>
+      <View style={styles.root}>
+        <Tab.Navigator
+          initialRouteName="Chat"
+          tabBarPosition="bottom"
+          tabBar={renderTabBar}
+          screenOptions={{
+            swipeEnabled: true,
+            lazy: true,
+            animationEnabled: false,
+          }}
+        >
+          <Tab.Screen name="Calls">
+            {() => <CallsScreen refreshToken={callsRefresh} />}
+          </Tab.Screen>
+          <Tab.Screen name="Snap">
+            {({ navigation }) => (
+              <SnapScreen
+                onSavedToVault={handleSavedToVault}
+                onSendToChat={(uri, kind, isMoment) => {
+                  setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment });
+                  setVaultRefresh((n) => n + 1);
+                  navigation.navigate('Chat');
+                }}
+              />
+            )}
+          </Tab.Screen>
+          <Tab.Screen name="Chat">
+            {({ navigation }) => (
+              <ChatScreen
+                onOpenSnap={() => navigation.navigate('Snap')}
+                pendingSnap={pendingSnap}
+                onConsumePendingSnap={handleConsumePendingSnap}
+                jumpToMessageId={jumpToMessageId}
+                onConsumeJumpMessage={handleConsumeJumpMessage}
+                profileVersion={profileVersion}
+                refreshToken={chatRefresh}
+                onPeerChanged={handlePeerChanged}
+                onMediaChanged={handleSavedToVault}
+              />
+            )}
+          </Tab.Screen>
+          <Tab.Screen name="Vault">
+            {({ navigation }) => (
+              <VaultScreen
+                refreshToken={vaultRefresh}
+                onShowInChat={(msgId) => {
+                  setJumpToMessageId(msgId);
+                  navigation.navigate('Chat');
+                }}
+                onSendToChat={(uri, kind) => {
+                  setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment: false });
+                  navigation.navigate('Chat');
+                }}
+              />
+            )}
+          </Tab.Screen>
+          <Tab.Screen name="Profile">
+            {() => <ProfileScreen onProfileChanged={handleProfileChanged} />}
+          </Tab.Screen>
+        </Tab.Navigator>
 
-      <CallOverlayHost onCallEnded={handleCallEnded} />
-    </View>
+        <CallOverlayHost onCallEnded={handleCallEnded} />
+      </View>
+    </AppLockGate>
   );
 }
 

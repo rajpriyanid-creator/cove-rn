@@ -112,7 +112,9 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
     if (!cameraActive) {
       setCamReady(false);
       if (isRecording) {
-        cameraRef.current?.stopRecording();
+        try {
+          cameraRef.current?.stopRecording();
+        } catch {}
         setIsRecording(false);
       }
     }

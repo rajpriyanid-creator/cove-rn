@@ -33,6 +33,8 @@ export interface LocalProfile {
 export interface PairedPeer {
   deviceId: string;
   displayName: string;
+  customNickname?: string | null;
+  avatarUri?: string | null;
   safetyNumber: string;
   pairedAt: number;
   lastSeenAt: number | null;
@@ -61,6 +63,11 @@ export interface StoredMessage {
   readReceiptSent?: boolean;
   editedAt: number | null;
   starred: boolean;
+  reactionsJson?: string | null;
+  pinned?: boolean;
+  pinnedAt?: number | null;
+  isMoment?: boolean;
+  expiresAt?: number | null;
   createdAt: number;
 }
 
@@ -76,6 +83,10 @@ export interface StoredMediaItem {
   source: 'snap' | 'chat' | 'imported';
   direction: MediaDirection;
   encrypted?: boolean;
+  isMoment?: boolean;
+  expiresAt?: number | null;
+  isSharedMemory?: boolean;
+  messageId?: string | null;
   createdAt: number;
 }
 
@@ -92,7 +103,7 @@ export interface StoredCall {
 
 export interface OutboxEntry {
   id: string;
-  kind: 'edit' | 'delete' | 'receipt';
+  kind: 'edit' | 'delete' | 'receipt' | 'reaction' | 'pin' | 'profile' | 'memory' | 'revoke';
   peerId: string;
   targetId: string;
   payloadJson: string;
@@ -106,6 +117,15 @@ export interface AppSettings {
   readReceipts: boolean;
   typingIndicator: boolean;
   showLastSeen: boolean;
+  appLockEnabled: boolean;
+  appLockTimeoutSec: number;
+  appLockBiometric: boolean;
+  chatWallpaper: string;
+}
+
+export interface AppLockPinMeta {
+  saltHex: string;
+  hashHex: string;
 }
 
 export interface StorageSecurityStatus {
@@ -124,6 +144,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   readReceipts: true,
   typingIndicator: true,
   showLastSeen: true,
+  appLockEnabled: false,
+  appLockTimeoutSec: 60,
+  appLockBiometric: true,
+  chatWallpaper: '',
 };
 
 const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
@@ -138,9 +162,10 @@ const SECURE_KEYS = {
   serverUrl: 'cove_server_url',
   fingerprint: 'cove_fingerprint',
   registrationSecret: 'cove_registration_secret',
+  appLockPin: 'cove_app_lock_pin_v1',
 } as const;
 
-const CURRENT_SCHEMA_VERSION = 2;
+const CURRENT_SCHEMA_VERSION = 3;
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let cachedCipherVersion = 'unavailable';
@@ -304,6 +329,35 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
 
       UPDATE messages SET read_receipt_sent = 1 WHERE direction = 'received' AND status = 'read';
       UPDATE messages SET media_state = 'done' WHERE media_id IS NOT NULL AND media_state = 'none';
+      PRAGMA user_version = 2;
+    `);
+  }
+
+  if (currentVersion < 3) {
+    // Phase 4 feature columns (reactions, pins, 24h moments, shared memories, nickname/avatar)
+    await addColumnIfMissing(db, 'paired_peers', 'custom_nickname', 'TEXT');
+    await addColumnIfMissing(db, 'paired_peers', 'avatar_uri', 'TEXT');
+
+    await addColumnIfMissing(db, 'messages', 'reactions_json', 'TEXT');
+    await addColumnIfMissing(db, 'messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
+    await addColumnIfMissing(db, 'messages', 'pinned_at', 'INTEGER');
+    await addColumnIfMissing(db, 'messages', 'is_moment', 'INTEGER NOT NULL DEFAULT 0');
+    await addColumnIfMissing(db, 'messages', 'expires_at', 'INTEGER');
+
+    await addColumnIfMissing(db, 'media_items', 'is_moment', 'INTEGER NOT NULL DEFAULT 0');
+    await addColumnIfMissing(db, 'media_items', 'expires_at', 'INTEGER');
+    await addColumnIfMissing(db, 'media_items', 'is_shared_memory', 'INTEGER NOT NULL DEFAULT 0');
+    await addColumnIfMissing(db, 'media_items', 'message_id', 'TEXT');
+
+    await db.execAsync(`
+      CREATE INDEX IF NOT EXISTS idx_messages_peer_pinned
+        ON messages(peer_id, pinned, pinned_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_expires
+        ON messages(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_media_expires
+        ON media_items(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_media_memory
+        ON media_items(is_shared_memory, created_at DESC);
       PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};
     `);
   }
@@ -446,6 +500,26 @@ export async function loadRegistrationSecret(): Promise<string> {
   return cachedRegSecret;
 }
 
+export async function loadAppLockPinMeta(): Promise<AppLockPinMeta | null> {
+  const raw = await SecureStore.getItemAsync(SECURE_KEYS.appLockPin, SECURE_STORE_OPTIONS);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as AppLockPinMeta;
+    if (parsed?.saltHex && parsed?.hashHex) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAppLockPinMeta(meta: AppLockPinMeta | null): Promise<void> {
+  if (!meta) {
+    await SecureStore.deleteItemAsync(SECURE_KEYS.appLockPin, SECURE_STORE_OPTIONS);
+  } else {
+    await SecureStore.setItemAsync(SECURE_KEYS.appLockPin, JSON.stringify(meta), SECURE_STORE_OPTIONS);
+  }
+}
+
 export async function loadSettings(): Promise<AppSettings> {
   if (cachedSettings) return cachedSettings;
   const db = await getDb();
@@ -458,6 +532,10 @@ export async function loadSettings(): Promise<AppSettings> {
     if (row.key === 'readReceipts') merged.readReceipts = row.value === 'true';
     if (row.key === 'typingIndicator') merged.typingIndicator = row.value === 'true';
     if (row.key === 'showLastSeen') merged.showLastSeen = row.value === 'true';
+    if (row.key === 'appLockEnabled') merged.appLockEnabled = row.value === 'true';
+    if (row.key === 'appLockTimeoutSec') merged.appLockTimeoutSec = Number(row.value) || 0;
+    if (row.key === 'appLockBiometric') merged.appLockBiometric = row.value === 'true';
+    if (row.key === 'chatWallpaper') merged.chatWallpaper = row.value;
   }
   cachedSettings = merged;
   return merged;
@@ -480,6 +558,8 @@ export async function saveSetting<K extends keyof AppSettings>(
 interface RawPeerRow {
   device_id: string;
   display_name: string;
+  custom_nickname: string | null;
+  avatar_uri: string | null;
   safety_number: string;
   paired_at: number;
   last_seen_at: number | null;
@@ -495,7 +575,9 @@ interface RawPeerRow {
 function mapPeer(row: RawPeerRow): PairedPeer {
   return {
     deviceId: row.device_id,
-    displayName: row.display_name,
+    displayName: row.custom_nickname || row.display_name,
+    customNickname: row.custom_nickname ?? null,
+    avatarUri: row.avatar_uri ?? null,
     safetyNumber: row.safety_number,
     pairedAt: row.paired_at,
     lastSeenAt: row.last_seen_at,
@@ -507,6 +589,25 @@ function mapPeer(row: RawPeerRow): PairedPeer {
     keyChanged: row.key_changed === 1,
     previousFingerprint: row.previous_fingerprint ?? null,
   };
+}
+
+export async function updatePeerProfile(
+  deviceId: string,
+  nickname: string | null,
+  avatarUri?: string | null,
+): Promise<void> {
+  const db = await getDb();
+  if (avatarUri !== undefined) {
+    await db.runAsync(
+      'UPDATE paired_peers SET custom_nickname = ?, avatar_uri = ? WHERE device_id = ?',
+      [nickname ? nickname.trim().slice(0, 40) : null, avatarUri, deviceId],
+    );
+  } else {
+    await db.runAsync('UPDATE paired_peers SET custom_nickname = ? WHERE device_id = ?', [
+      nickname ? nickname.trim().slice(0, 40) : null,
+      deviceId,
+    ]);
+  }
 }
 
 export async function getPrimaryPeer(): Promise<PairedPeer | null> {
@@ -623,6 +724,11 @@ interface RawMessageRow {
   read_receipt_sent: number;
   edited_at: number | null;
   starred: number;
+  reactions_json: string | null;
+  pinned: number;
+  pinned_at: number | null;
+  is_moment: number;
+  expires_at: number | null;
   created_at: number;
 }
 
@@ -643,6 +749,11 @@ function mapMsg(r: RawMessageRow): StoredMessage {
     readReceiptSent: r.read_receipt_sent === 1,
     editedAt: r.edited_at ?? null,
     starred: r.starred === 1,
+    reactionsJson: r.reactions_json ?? null,
+    pinned: r.pinned === 1,
+    pinnedAt: r.pinned_at ?? null,
+    isMoment: r.is_moment === 1,
+    expiresAt: r.expires_at ?? null,
     createdAt: r.created_at,
   };
 }
@@ -655,7 +766,7 @@ export async function listMessagesPage(
   options: { limit?: number; beforeCreatedAt?: number; beforeId?: string } = {},
 ): Promise<{ items: StoredMessage[]; hasMore: boolean }> {
   const db = await getDb();
-  const limit = Math.max(1, Math.min(200, options.limit ?? 80));
+  const limit = Math.max(1, Math.min(1000, options.limit ?? 80));
   let rows: RawMessageRow[];
 
   if (options.beforeCreatedAt !== undefined && options.beforeId) {
@@ -757,8 +868,8 @@ export async function saveMessage(msg: StoredMessage): Promise<boolean> {
     `INSERT INTO messages (
       id, peer_id, sender_id, direction, text, reply_to_id, reply_preview,
       media_id, media_kind, media_ref_json, media_state, status, read_receipt_sent,
-      edited_at, starred, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      edited_at, starred, reactions_json, pinned, pinned_at, is_moment, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       text = CASE
         WHEN messages.edited_at IS NOT NULL AND (excluded.edited_at IS NULL OR excluded.edited_at < messages.edited_at)
@@ -779,6 +890,8 @@ export async function saveMessage(msg: StoredMessage): Promise<boolean> {
         ELSE messages.edited_at
       END,
       starred = MAX(messages.starred, excluded.starred),
+      is_moment = MAX(messages.is_moment, excluded.is_moment),
+      expires_at = COALESCE(messages.expires_at, excluded.expires_at),
       status = CASE
         WHEN excluded.status = 'read' THEN 'read'
         WHEN excluded.status = 'delivered' AND messages.status != 'read' THEN 'delivered'
@@ -803,6 +916,11 @@ export async function saveMessage(msg: StoredMessage): Promise<boolean> {
       msg.readReceiptSent ? 1 : 0,
       editedAt,
       msg.starred ? 1 : 0,
+      msg.reactionsJson ?? null,
+      msg.pinned ? 1 : 0,
+      msg.pinnedAt ?? null,
+      msg.isMoment ? 1 : 0,
+      msg.expiresAt ?? null,
       msg.createdAt,
     ],
   );
@@ -979,6 +1097,167 @@ export async function toggleMessageStar(id: string, starred: boolean): Promise<v
   await db.runAsync('UPDATE messages SET starred = ? WHERE id = ?', [starred ? 1 : 0, id]);
 }
 
+// --- Phase 4: Reactions, Pins (max 3), Search, Unread Position, 24h Moments ---
+
+export function parseReactionsMap(raw: string | null | undefined): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function setMessageReaction(
+  messageId: string,
+  actorDeviceId: string,
+  emoji: string | null,
+): Promise<string | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ reactions_json: string | null }>(
+    'SELECT reactions_json FROM messages WHERE id = ?',
+    [messageId],
+  );
+  if (!row) return null;
+  const map = parseReactionsMap(row.reactions_json);
+  if (emoji && emoji.trim().length > 0) {
+    map[actorDeviceId] = emoji.trim();
+  } else {
+    delete map[actorDeviceId];
+  }
+  const serialized = Object.keys(map).length > 0 ? JSON.stringify(map) : null;
+  await db.runAsync('UPDATE messages SET reactions_json = ? WHERE id = ?', [serialized, messageId]);
+  return serialized;
+}
+
+export async function setMessagePinned(
+  messageId: string,
+  peerId: string,
+  pinned: boolean,
+  pinnedAt = Date.now(),
+): Promise<{ ok: boolean; error?: string }> {
+  const db = await getDb();
+  if (pinned) {
+    const msg = await db.getFirstAsync<{ is_moment: number; pinned: number }>(
+      'SELECT is_moment, pinned FROM messages WHERE id = ?',
+      [messageId],
+    );
+    if (!msg) return { ok: false, error: 'Message not found' };
+    if (msg.is_moment === 1) return { ok: false, error: '24-hour moments cannot be pinned.' };
+    if (msg.pinned === 0) {
+      const countRow = await db.getFirstAsync<{ c: number }>(
+        'SELECT COUNT(*) as c FROM messages WHERE peer_id = ? AND pinned = 1',
+        [peerId],
+      );
+      if ((countRow?.c ?? 0) >= 3) {
+        return { ok: false, error: 'You can pin up to 3 messages. Unpin one first.' };
+      }
+    }
+    await db.runAsync('UPDATE messages SET pinned = 1, pinned_at = ? WHERE id = ?', [pinnedAt, messageId]);
+  } else {
+    await db.runAsync('UPDATE messages SET pinned = 0, pinned_at = NULL WHERE id = ?', [messageId]);
+  }
+  return { ok: true };
+}
+
+export async function listPinnedMessages(peerId: string): Promise<StoredMessage[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<RawMessageRow>(
+    'SELECT * FROM messages WHERE peer_id = ? AND pinned = 1 ORDER BY pinned_at DESC LIMIT 3',
+    [peerId],
+  );
+  return rows.map(mapMsg);
+}
+
+export async function searchMessages(peerId: string, query: string, limit = 100): Promise<StoredMessage[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const db = await getDb();
+  const pattern = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
+  const rows = await db.getAllAsync<RawMessageRow>(
+    "SELECT * FROM messages WHERE peer_id = ? AND text LIKE ? ESCAPE '\\' ORDER BY created_at ASC, id ASC LIMIT ?",
+    [peerId, pattern, limit],
+  );
+  return rows.map(mapMsg);
+}
+
+export async function getFirstUnreadMessageId(peerId: string): Promise<string | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ id: string }>(
+    "SELECT id FROM messages WHERE peer_id = ? AND direction = 'received' AND read_receipt_sent = 0 ORDER BY created_at ASC, id ASC LIMIT 1",
+    [peerId],
+  );
+  return row?.id ?? null;
+}
+
+export async function getUnreadCount(peerId: string): Promise<number> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ c: number }>(
+    "SELECT COUNT(*) as c FROM messages WHERE peer_id = ? AND direction = 'received' AND read_receipt_sent = 0",
+    [peerId],
+  );
+  return row?.c ?? 0;
+}
+
+export async function getMessageByMediaUri(uri: string): Promise<StoredMessage | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<RawMessageRow>(
+    'SELECT * FROM messages WHERE media_id = ? LIMIT 1',
+    [uri],
+  );
+  return row ? mapMsg(row) : null;
+}
+
+export async function setMediaSharedMemory(id: string, isShared: boolean): Promise<{ ok: boolean; error?: string }> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ is_moment: number }>(
+    'SELECT is_moment FROM media_items WHERE id = ?',
+    [id],
+  );
+  if (!row) return { ok: false, error: 'Media item not found' };
+  if (isShared && row.is_moment === 1) {
+    return { ok: false, error: '24-hour moments cannot be added to Shared memories.' };
+  }
+  await db.runAsync('UPDATE media_items SET is_shared_memory = ? WHERE id = ?', [
+    isShared ? 1 : 0,
+    id,
+  ]);
+  return { ok: true };
+}
+
+export async function purgeExpiredMoments(now = Date.now()): Promise<{ deletedCount: number; blobIds: string[] }> {
+  const db = await getDb();
+  const expiredMsgs = await db.getAllAsync<{
+    id: string;
+    peer_id: string;
+    sender_id: string;
+    media_id: string | null;
+    media_ref_json: string | null;
+  }>('SELECT id, peer_id, sender_id, media_id, media_ref_json FROM messages WHERE is_moment = 1 AND expires_at IS NOT NULL AND expires_at <= ?', [now]);
+
+  const blobIds: string[] = [];
+  for (const m of expiredMsgs) {
+    if (m.media_ref_json) {
+      try {
+        const ref = JSON.parse(m.media_ref_json) as { blobId?: string };
+        if (ref.blobId) blobIds.push(ref.blobId);
+      } catch {}
+    }
+    await deleteMessageById(m.id, true, { peerId: m.peer_id, senderId: m.sender_id, deletedAt: now });
+  }
+
+  const expiredMedia = await db.getAllAsync<{ id: string; uri: string }>(
+    'SELECT id, uri FROM media_items WHERE is_moment = 1 AND expires_at IS NOT NULL AND expires_at <= ?',
+    [now],
+  );
+  for (const item of expiredMedia) {
+    await db.runAsync('DELETE FROM media_items WHERE id = ?', [item.id]);
+    if (item.uri) await deleteVaultFile(item.uri);
+  }
+  return { deletedCount: expiredMsgs.length + expiredMedia.length, blobIds };
+}
+
 export async function deleteMessageById(
   id: string,
   removeVaultMedia = true,
@@ -1091,6 +1370,10 @@ export async function listMediaItems(): Promise<StoredMediaItem[]> {
     source: StoredMediaItem['source'];
     direction: MediaDirection;
     encrypted: number;
+    is_moment: number;
+    expires_at: number | null;
+    is_shared_memory: number;
+    message_id: string | null;
     created_at: number;
   }>('SELECT * FROM media_items ORDER BY created_at DESC');
 
@@ -1106,6 +1389,10 @@ export async function listMediaItems(): Promise<StoredMediaItem[]> {
     source: r.source,
     direction: r.direction || 'local',
     encrypted: r.encrypted === 1,
+    isMoment: r.is_moment === 1,
+    expiresAt: r.expires_at ?? null,
+    isSharedMemory: r.is_shared_memory === 1,
+    messageId: r.message_id ?? null,
     createdAt: r.created_at,
   }));
 }
@@ -1158,14 +1445,17 @@ export async function saveMediaItem(item: StoredMediaItem): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO media_items (
-      id, kind, uri, title, mime_type, size_bytes, saved, favourite, source, direction, encrypted, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, kind, uri, title, mime_type, size_bytes, saved, favourite, source, direction, encrypted,
+      is_moment, expires_at, is_shared_memory, message_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       saved = excluded.saved,
       favourite = excluded.favourite,
       title = excluded.title,
       direction = excluded.direction,
-      encrypted = MAX(media_items.encrypted, excluded.encrypted)`,
+      encrypted = MAX(media_items.encrypted, excluded.encrypted),
+      is_shared_memory = MAX(media_items.is_shared_memory, excluded.is_shared_memory),
+      message_id = COALESCE(excluded.message_id, media_items.message_id)`,
     [
       item.id,
       item.kind,
@@ -1178,6 +1468,10 @@ export async function saveMediaItem(item: StoredMediaItem): Promise<void> {
       item.source,
       item.direction,
       item.encrypted ? 1 : 0,
+      item.isMoment ? 1 : 0,
+      item.expiresAt ?? null,
+      item.isSharedMemory ? 1 : 0,
+      item.messageId ?? null,
       item.createdAt,
     ],
   );

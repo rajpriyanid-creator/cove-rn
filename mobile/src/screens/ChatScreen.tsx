@@ -1,8 +1,18 @@
+/**
+ * Cove Chat Screen (Phase 4 — complete feature set):
+ * - #2 Unread divider on fresh open, tab scroll preserved, follow at bottom, floating down arrow w/ count
+ * - #4 Quick emoji reaction bar (1 per person, changeable/removable, E2EE synced)
+ * - #5 Custom nickname/avatar + per-phone chat wallpaper with dark readability scrim
+ * - #7 & #8 Keep vs 24-hour Moment for snaps & voice notes
+ * - #10 Full-DB Search (prev/next jump + highlight) & Pin up to 3 messages
+ * - #12 Instant offline load + gallery photo/video picker inside composer
+ */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
   FlatList,
+  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -16,15 +26,23 @@ import {
 import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Audio } from 'expo-av';
+import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import {
+  ArrowDown,
   Camera,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   CornerUpLeft,
+  Image as ImageIcon,
   KeyRound,
   Lock,
   Mic,
   Pencil,
   Phone,
+  Pin,
+  Search,
   Send,
   Server,
   ShieldCheck,
@@ -35,7 +53,7 @@ import {
 } from 'lucide-react-native';
 import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
 import { SwipeableMessageBubble } from '../components/SwipeableMessageBubble';
-import { persistMediaToVault } from '../core/media';
+import { compressPhotoForSend, persistMediaToVault } from '../core/media';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
 import {
   acceptPeerKeyChange,
@@ -45,34 +63,53 @@ import {
   sendEncryptedMessage,
   sendMessageDelete,
   sendMessageEdit,
+  sendPinToggle,
+  sendReaction,
   sendReadReceipt,
 } from '../core/session';
 import {
   AppSettings,
   deleteMessageById,
   generateId,
+  getFirstUnreadMessageId,
   getPrimaryPeer,
   listMessagesPage,
+  listPinnedMessages,
   listStarredMessages,
   loadProfile,
   loadSettings,
   LocalProfile,
   markMessagesReadLocally,
   PairedPeer,
+  parseReactionsMap,
   saveMediaItem,
   saveMessage,
+  searchMessages,
+  setMessagePinned,
+  setMessageReaction,
   StoredMessage,
   toggleMessageStar,
   updateMessageStatus,
   updateMessageText,
 } from '../core/storage';
+import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
+
+const REACTION_EMOJIS = ['❤️', '😂', '😮', '😢', '🙏', '👍', '🔥'];
+const WALLPAPER_COLORS: Record<string, string> = {
+  '': '#000000',
+  obsidian: '#101218',
+  midnight: '#0B1628',
+  forest: '#0C1A14',
+};
 
 interface ChatScreenProps {
   onOpenSnap?: () => void;
   pendingSnap?: { id: string; uri: string; kind: 'photo' | 'video'; isMoment?: boolean } | null;
   onConsumePendingSnap?: () => void;
+  jumpToMessageId?: string | null;
+  onConsumeJumpMessage?: () => void;
   profileVersion?: number;
   refreshToken?: number;
   onPeerChanged?: (peer: PairedPeer | null) => void;
@@ -83,6 +120,8 @@ export function ChatScreen({
   onOpenSnap,
   pendingSnap,
   onConsumePendingSnap,
+  jumpToMessageId,
+  onConsumeJumpMessage,
   profileVersion = 0,
   refreshToken = 0,
   onPeerChanged,
@@ -94,12 +133,20 @@ export function ChatScreen({
   isFocusedRef.current = isFocused;
   const appStateRef = useRef(AppState.currentState);
   const showStarredRef = useRef(false);
+  const nearBottomRef = useRef(true);
+  const initialPositionedRef = useRef(false);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef<AppSettings>({
     screenshotProtection: true,
     readReceipts: true,
     typingIndicator: true,
     showLastSeen: true,
+    appLockEnabled: false,
+    appLockTimeoutSec: 60,
+    appLockBiometric: true,
+    chatWallpaper: '',
   });
+
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingThrottleRef = useRef(0);
@@ -115,20 +162,30 @@ export function ChatScreen({
 
   const [hydrated, setHydrated] = useState(false);
   const [profile, setProfile] = useState<LocalProfile | null>(null);
-  const [settings, setSettings] = useState<AppSettings>({
-    screenshotProtection: true,
-    readReceipts: true,
-    typingIndicator: true,
-    showLastSeen: true,
-  });
+  const [settings, setSettings] = useState<AppSettings>(settingsRef.current);
   const [peer, setPeer] = useState<PairedPeer | null>(null);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [starredMessages, setStarredMessages] = useState<StoredMessage[]>([]);
+  const [pinnedMessages, setPinnedMessages] = useState<StoredMessage[]>([]);
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [showStarredOnly, setShowStarredOnly] = useState(false);
-  showStarredRef.current = showStarredOnly;
-  settingsRef.current = settings;
+
+  // Feature #2: unread divider & floating down arrow
+  const [unreadDividerId, setUnreadDividerId] = useState<string | null>(null);
+  const [unreadBelowCount, setUnreadBelowCount] = useState(0);
+  const [showDownArrow, setShowDownArrow] = useState(false);
+
+  // Feature #10: whole-DB search
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<StoredMessage[]>([]);
+  const [searchCursor, setSearchCursor] = useState(0);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+
+  // Voice moment option (Feature #7 & #8)
+  const [voiceIsMoment, setVoiceIsMoment] = useState(false);
+
   const [draft, setDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<StoredMessage | null>(null);
   const [editingTarget, setEditingTarget] = useState<StoredMessage | null>(null);
@@ -150,7 +207,54 @@ export function ChatScreen({
   const [serverError, setServerError] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<'invite' | 'accept' | null>(null);
 
-  // 1.7 Strict read receipts: sent ONLY when Chat tab is focused, app is active, not in Starred view, AND message is actually visible on screen
+  showStarredRef.current = showStarredOnly;
+  settingsRef.current = settings;
+
+  const isImageWallpaper =
+    Boolean(settings.chatWallpaper) && !(settings.chatWallpaper in WALLPAPER_COLORS);
+  const { uri: wallpaperUri } = useDecryptedMediaUri(
+    isImageWallpaper ? settings.chatWallpaper : null,
+    'photo',
+  );
+  const { uri: avatarUri } = useDecryptedMediaUri(peer?.avatarUri ?? null, 'photo');
+
+  const flashHighlight = useCallback((id: string) => {
+    setHighlightedId(id);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => setHighlightedId(null), 1800);
+  }, []);
+
+  const jumpToId = useCallback(
+    async (targetId: string) => {
+      const pr = peerRef.current;
+      if (!pr) return;
+      let idx = messages.findIndex((m) => m.id === targetId);
+      if (idx < 0) {
+        // Expand message window from local SQLite until found (up to 500)
+        const wide = await listMessagesPage(pr.deviceId, { limit: 500 });
+        setMessages(wide.items);
+        setHasMoreMessages(wide.hasMore);
+        msgCountRef.current = wide.items.length;
+        idx = wide.items.findIndex((m) => m.id === targetId);
+      }
+      if (idx >= 0) {
+        setShowStarredOnly(false);
+        requestAnimationFrame(() => {
+          listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.35 });
+          flashHighlight(targetId);
+        });
+      }
+    },
+    [messages, flashHighlight],
+  );
+
+  useEffect(() => {
+    if (!jumpToMessageId || !hydrated) return;
+    const id = jumpToMessageId;
+    onConsumeJumpMessage?.();
+    jumpToId(id).catch(() => {});
+  }, [jumpToMessageId, hydrated, onConsumeJumpMessage, jumpToId]);
+
   const emitVisibleReceipts = useCallback(async (items: StoredMessage[]) => {
     const pr = peerRef.current;
     if (
@@ -210,24 +314,53 @@ export function ChatScreen({
     }
     setPeer(primaryPeer);
     onPeerChanged?.(primaryPeer);
+
     if (primaryPeer) {
       setPeerLastSeen(primaryPeer.lastSeenAt ?? null);
-      const page = await listMessagesPage(primaryPeer.deviceId, { limit: 80 });
-      const grew = page.items.length > msgCountRef.current;
+      const [page, pinned] = await Promise.all([
+        listMessagesPage(primaryPeer.deviceId, { limit: 80 }),
+        listPinnedMessages(primaryPeer.deviceId),
+      ]);
+      const prevLen = msgCountRef.current;
+      const grew = page.items.length > prevLen;
+      const newCount = Math.max(0, page.items.length - prevLen);
       msgCountRef.current = page.items.length;
       setMessages(page.items);
+      setPinnedMessages(pinned);
       setHasMoreMessages(page.hasMore);
+
       if (showStarredRef.current) {
-        const starred = await listStarredMessages(primaryPeer.deviceId);
-        setStarredMessages(starred);
+        setStarredMessages(await listStarredMessages(primaryPeer.deviceId));
       }
-      if (grew && !showStarredRef.current) {
-        requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+
+      if (!initialPositionedRef.current) {
+        initialPositionedRef.current = true;
+        const firstUnread = await getFirstUnreadMessageId(primaryPeer.deviceId);
+        if (firstUnread) {
+          setUnreadDividerId(firstUnread);
+          const idx = page.items.findIndex((m) => m.id === firstUnread);
+          if (idx >= 0) {
+            requestAnimationFrame(() =>
+              listRef.current?.scrollToIndex({ index: idx, animated: false, viewPosition: 0.2 }),
+            );
+          }
+        } else if (page.items.length > 0) {
+          requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
+        }
+      } else if (grew && !showStarredRef.current) {
+        if (nearBottomRef.current) {
+          requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+        } else {
+          // Do NOT jump when scrolled up — bump floating down arrow unread count
+          setUnreadBelowCount((c) => c + newCount);
+          setShowDownArrow(true);
+        }
       }
     } else {
       msgCountRef.current = 0;
       setMessages([]);
       setStarredMessages([]);
+      setPinnedMessages([]);
       setHasMoreMessages(false);
       setPeerOnline(false);
       setPeerTyping(false);
@@ -235,12 +368,42 @@ export function ChatScreen({
     setHydrated(true);
   }, [onPeerChanged]);
 
-  // 1.8 Load full-DB starred messages only when toggling Star view (never fires read receipts)
+  useEffect(() => {
+    hydrate();
+  }, [hydrate, profileVersion, refreshToken]);
+
   useEffect(() => {
     const pr = peerRef.current;
     if (!showStarredOnly || !pr) return;
     listStarredMessages(pr.deviceId).then(setStarredMessages).catch(() => {});
   }, [showStarredOnly]);
+
+  // Whole-DB live search
+  useEffect(() => {
+    const pr = peerRef.current;
+    if (!searchOpen || !pr || !searchQuery.trim()) {
+      setSearchResults([]);
+      setSearchCursor(0);
+      return;
+    }
+    let cancelled = false;
+    searchMessages(pr.deviceId, searchQuery).then((res) => {
+      if (!cancelled) {
+        setSearchResults(res);
+        setSearchCursor(res.length > 0 ? res.length - 1 : 0);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [searchOpen, searchQuery]);
+
+  const stepSearch = (delta: number) => {
+    if (searchResults.length === 0) return;
+    const next = (searchCursor + delta + searchResults.length) % searchResults.length;
+    setSearchCursor(next);
+    jumpToId(searchResults[next].id).catch(() => {});
+  };
 
   const handleLoadOlder = useCallback(async () => {
     const pr = peerRef.current;
@@ -269,13 +432,10 @@ export function ChatScreen({
   }, [loadingOlder, hasMoreMessages, messages]);
 
   useEffect(() => {
-    hydrate();
-  }, [hydrate, profileVersion, refreshToken]);
-
-  useEffect(() => {
     return () => {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (recTimerRef.current) clearInterval(recTimerRef.current);
       if (recordingRef.current) {
         recordingRef.current.stopAndUnloadAsync().catch(() => {});
@@ -313,7 +473,7 @@ export function ChatScreen({
     return unsub;
   }, []);
 
-  // Deterministic single-send guard: consumes snap ID synchronously BEFORE any await
+  // Deterministic single-send guard for pendingSnap
   useEffect(() => {
     if (!pendingSnap || !hydrated) return;
     if (consumedSnapIdRef.current === pendingSnap.id) return;
@@ -329,12 +489,15 @@ export function ChatScreen({
     }
 
     (async () => {
+      const now = Date.now();
+      const isMoment = Boolean(snap.isMoment);
+      const expiresAt = isMoment ? now + 24 * 60 * 60 * 1000 : null;
       const msg: StoredMessage = {
         id: await generateId('msg'),
         peerId: pr.deviceId,
         senderId: p.deviceId,
         direction: 'sent',
-        text: snap.kind === 'video' ? 'Video Snap' : 'Photo Snap',
+        text: `${isMoment ? '24h ' : ''}${snap.kind === 'video' ? 'Video Snap' : 'Photo Snap'}`,
         replyToId: null,
         replyPreview: null,
         mediaId: snap.uri,
@@ -342,7 +505,9 @@ export function ChatScreen({
         status: 'pending',
         editedAt: null,
         starred: false,
-        createdAt: Date.now(),
+        isMoment,
+        expiresAt,
+        createdAt: now,
       };
       await saveMessage(msg);
       msgCountRef.current += 1;
@@ -363,6 +528,72 @@ export function ChatScreen({
     if (showStarredOnly) return starredMessages;
     return messages;
   }, [messages, starredMessages, showStarredOnly]);
+
+  const handlePickGallerySend = async () => {
+    const p = profileRef.current;
+    const pr = peerRef.current;
+    if (!p || !pr) return;
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Permission needed', 'Allow gallery access to send photos or videos.');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images', 'videos'],
+        quality: 0.78,
+      });
+      if (res.canceled || !res.assets[0]) return;
+      const asset = res.assets[0];
+      const kind = asset.type === 'video' ? 'video' : 'photo';
+      const mimeType = asset.mimeType || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
+      const src = kind === 'photo' ? await compressPhotoForSend(asset.uri) : asset.uri;
+      const mediaId = await generateId('media');
+      const stored = await persistMediaToVault(src, mediaId, kind, mimeType);
+      const now = Date.now();
+      const msgId = await generateId('msg');
+      await saveMediaItem({
+        id: mediaId,
+        kind,
+        uri: stored.uri,
+        title: asset.fileName || (kind === 'video' ? 'Video' : 'Photo'),
+        mimeType,
+        sizeBytes: stored.sizeBytes,
+        saved: false,
+        favourite: false,
+        source: 'chat',
+        direction: 'sent',
+        encrypted: true,
+        messageId: msgId,
+        createdAt: now,
+      });
+      onMediaChanged?.();
+      const msg: StoredMessage = {
+        id: msgId,
+        peerId: pr.deviceId,
+        senderId: p.deviceId,
+        direction: 'sent',
+        text: kind === 'video' ? 'Video' : 'Photo',
+        replyToId: replyTarget?.id ?? null,
+        replyPreview: replyTarget?.text.slice(0, 60) ?? null,
+        mediaId: stored.uri,
+        mediaKind: kind,
+        status: 'pending',
+        editedAt: null,
+        starred: false,
+        createdAt: now,
+      };
+      setReplyTarget(null);
+      await saveMessage(msg);
+      msgCountRef.current += 1;
+      setMessages((prev) => [...prev, msg]);
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+      const status = await sendEncryptedMessage(pr, msg, 'snap', kind).catch(() => 'failed' as const);
+      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, status } : m)));
+    } catch (err) {
+      Alert.alert('Send failed', err instanceof Error ? err.message : 'Could not send media.');
+    }
+  };
 
   const runInvite = useCallback(async () => {
     setIsPairingBusy(true);
@@ -495,9 +726,7 @@ export function ChatScreen({
               : m,
         ),
       );
-      if (relayClient.isRegistered) {
-        sendMessageEdit(pr, target.id, text, editedAt).catch(() => {});
-      }
+      sendMessageEdit(pr, target.id, text, editedAt).catch(() => {});
       return;
     }
 
@@ -550,12 +779,7 @@ export function ChatScreen({
               ? 'audio'
               : 'photo'
           : undefined);
-      const status = await sendEncryptedMessage(
-        pr,
-        item,
-        item.mediaId ? 'snap' : 'text',
-        inferredKind,
-      );
+      const status = await sendEncryptedMessage(pr, item, item.mediaId ? 'snap' : 'text', inferredKind);
       setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status } : m)));
     } catch (err) {
       await updateMessageStatus(item.id, 'failed').catch(() => {});
@@ -566,15 +790,11 @@ export function ChatScreen({
 
   const handleRetryDownload = useCallback(
     async (item: StoredMessage) => {
-      setMessages((prev) =>
-        prev.map((m) => (m.id === item.id ? { ...m, mediaState: 'pending' } : m)),
-      );
+      setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, mediaState: 'pending' } : m)));
       const res = await retryDownloadMessageMedia(item.id);
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === item.id
-            ? { ...m, mediaState: res.state, mediaId: res.uri ?? m.mediaId }
-            : m,
+          m.id === item.id ? { ...m, mediaState: res.state, mediaId: res.uri ?? m.mediaId } : m,
         ),
       );
       if (res.ok) onMediaChanged?.();
@@ -587,7 +807,7 @@ export function ChatScreen({
     if (!pr) return;
     Alert.alert(
       'Verify new encryption key',
-      'Only accept if your contact reinstalled Cove or switched devices. Messages before verification stay locked.',
+      'Only accept if your contact reinstalled Cove or switched devices.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -624,8 +844,44 @@ export function ChatScreen({
       uri: item.mediaId,
       kind: item.mediaKind === 'video' ? 'video' : 'photo',
       title: item.text || (item.mediaKind === 'video' ? 'Video Snap' : 'Photo Snap'),
+      isMoment: item.isMoment,
     });
   }, []);
+
+  const handleReact = async (emoji: string) => {
+    const item = actionTarget;
+    const p = profileRef.current;
+    const pr = peerRef.current;
+    setActionTarget(null);
+    if (!item || !p || !pr) return;
+    const cur = parseReactionsMap(item.reactionsJson);
+    const nextEmoji = cur[p.deviceId] === emoji ? null : emoji;
+    await Haptics.selectionAsync().catch(() => {});
+    const serialized = await setMessageReaction(item.id, p.deviceId, nextEmoji);
+    setMessages((prev) =>
+      prev.map((m) => (m.id === item.id ? { ...m, reactionsJson: serialized } : m)),
+    );
+    sendReaction(pr, item.id, nextEmoji).catch(() => {});
+  };
+
+  const handleActionPin = async () => {
+    const item = actionTarget;
+    const pr = peerRef.current;
+    setActionTarget(null);
+    if (!item || !pr) return;
+    const next = !item.pinned;
+    const res = await setMessagePinned(item.id, pr.deviceId, next);
+    if (!res.ok) {
+      Alert.alert('Cannot pin', res.error || 'Try again');
+      return;
+    }
+    const pinned = await listPinnedMessages(pr.deviceId);
+    setPinnedMessages(pinned);
+    setMessages((prev) =>
+      prev.map((m) => (m.id === item.id ? { ...m, pinned: next, pinnedAt: next ? Date.now() : null } : m)),
+    );
+    sendPinToggle(pr, item.id, next).catch(() => {});
+  };
 
   const handleActionStar = async () => {
     const item = actionTarget;
@@ -663,13 +919,14 @@ export function ChatScreen({
         .map((m) => (m.replyToId === item.id ? { ...m, replyPreview: 'Deleted message' } : m)),
     );
     setStarredMessages((prev) => prev.filter((m) => m.id !== item.id));
+    setPinnedMessages((prev) => prev.filter((m) => m.id !== item.id));
     if (replyTarget?.id === item.id) setReplyTarget(null);
     if (editingTarget?.id === item.id) {
       setEditingTarget(null);
       setDraft('');
     }
     if (res.deletedMedia) onMediaChanged?.();
-    if (forEveryone && pr && relayClient.isRegistered) {
+    if (forEveryone && pr) {
       sendMessageDelete(pr, item.id).catch(() => {});
     }
   };
@@ -678,24 +935,15 @@ export function ChatScreen({
     const item = actionTarget;
     if (!item) return;
     setActionTarget(null);
-    const isSent = item.direction === 'sent';
     const buttons = [
       { text: 'Cancel', style: 'cancel' as const },
-      {
-        text: 'Delete for me',
-        style: 'destructive' as const,
-        onPress: () => {
-          performDelete(item, false);
-        },
-      },
+      { text: 'Delete for me', style: 'destructive' as const, onPress: () => performDelete(item, false) },
     ];
-    if (isSent) {
+    if (item.direction === 'sent') {
       buttons.push({
         text: 'Delete for everyone',
         style: 'destructive' as const,
-        onPress: () => {
-          performDelete(item, true);
-        },
+        onPress: () => performDelete(item, true),
       });
     }
     Alert.alert('Delete message', 'Choose how to remove this message.', buttons);
@@ -746,6 +994,7 @@ export function ChatScreen({
       );
       recordingRef.current = recording;
       setVoiceSec(0);
+      setVoiceIsMoment(false);
       setIsRecordingVoice(true);
       recTimerRef.current = setInterval(() => setVoiceSec((s) => s + 1), 1000);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
@@ -768,6 +1017,7 @@ export function ChatScreen({
   const handleSendVoice = async () => {
     const rec = recordingRef.current;
     const duration = voiceSec;
+    const asMoment = voiceIsMoment;
     const p = profileRef.current;
     const pr = peerRef.current;
     stopRecTimer();
@@ -781,9 +1031,12 @@ export function ChatScreen({
       const rawUri = rec.getURI();
       if (!rawUri) return;
 
+      const now = Date.now();
+      const expiresAt = asMoment ? now + 24 * 60 * 60 * 1000 : null;
       const mediaId = await generateId('media');
+      const msgId = await generateId('msg');
       const stored = await persistMediaToVault(rawUri, mediaId, 'audio', 'audio/m4a');
-      const title = `Voice note · ${formatRecTime(duration)}`;
+      const title = `${asMoment ? '24h ' : ''}Voice note · ${formatRecTime(duration)}`;
       await saveMediaItem({
         id: mediaId,
         kind: 'audio',
@@ -796,12 +1049,15 @@ export function ChatScreen({
         source: 'chat',
         direction: 'sent',
         encrypted: stored.encrypted,
-        createdAt: Date.now(),
+        isMoment: asMoment,
+        expiresAt,
+        messageId: msgId,
+        createdAt: now,
       });
       onMediaChanged?.();
 
       const msg: StoredMessage = {
-        id: await generateId('msg'),
+        id: msgId,
         peerId: pr.deviceId,
         senderId: p.deviceId,
         direction: 'sent',
@@ -813,9 +1069,10 @@ export function ChatScreen({
         status: 'pending',
         editedAt: null,
         starred: false,
-        createdAt: Date.now(),
+        isMoment: asMoment,
+        expiresAt,
+        createdAt: now,
       };
-
       setReplyTarget(null);
       await saveMessage(msg);
       msgCountRef.current += 1;
@@ -837,6 +1094,8 @@ export function ChatScreen({
     ({ item }: { item: StoredMessage }) => (
       <SwipeableMessageBubble
         item={item}
+        highlighted={highlightedId === item.id}
+        showUnreadDivider={!showStarredOnly && unreadDividerId === item.id}
         onReply={handleReply}
         onOpenActions={handleOpenActions}
         onOpenMedia={handleOpenMedia}
@@ -844,7 +1103,16 @@ export function ChatScreen({
         onRetryDownload={handleRetryDownload}
       />
     ),
-    [handleReply, handleOpenActions, handleOpenMedia, handleRetryMessage, handleRetryDownload],
+    [
+      highlightedId,
+      showStarredOnly,
+      unreadDividerId,
+      handleReply,
+      handleOpenActions,
+      handleOpenMedia,
+      handleRetryMessage,
+      handleRetryDownload,
+    ],
   );
 
   const statusColor = peer
@@ -881,15 +1149,28 @@ export function ChatScreen({
         ? 'Ready to pair'
         : 'Connecting to server…';
 
+  const bgColor = WALLPAPER_COLORS[settings.chatWallpaper] ?? colors.bgPrimary;
+
   return (
     <KeyboardAvoidingView
-      style={[styles.container, { paddingTop: insets.top }]}
+      style={[styles.container, { paddingTop: insets.top, backgroundColor: bgColor }]}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
+      {wallpaperUri && (
+        <>
+          <Image source={{ uri: wallpaperUri }} style={StyleSheet.absoluteFill} resizeMode="cover" />
+          <View style={styles.wallpaperScrim} pointerEvents="none" />
+        </>
+      )}
+
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <View style={styles.avatar}>
-            <Lock size={15} color={colors.textPrimary} />
+            {avatarUri ? (
+              <Image source={{ uri: avatarUri }} style={styles.avatarImg} />
+            ) : (
+              <Lock size={15} color={colors.textPrimary} />
+            )}
           </View>
           <View>
             <Text style={styles.title}>{peer ? peer.displayName : 'Cove'}</Text>
@@ -903,14 +1184,20 @@ export function ChatScreen({
           <View style={styles.headerActions}>
             <Pressable
               onPress={() => {
+                setSearchOpen((v) => !v);
+                setSearchQuery('');
+              }}
+              style={[styles.hdrBtn, searchOpen && styles.hdrBtnActive]}
+              accessibilityLabel="Search chat"
+            >
+              <Search size={15} color={colors.textPrimary} />
+            </Pressable>
+            <Pressable
+              onPress={() => {
                 Haptics.selectionAsync().catch(() => {});
                 setShowStarredOnly((v) => !v);
               }}
-              style={({ pressed }) => [
-                styles.hdrBtn,
-                showStarredOnly && styles.hdrBtnActive,
-                pressed && styles.pressed,
-              ]}
+              style={[styles.hdrBtn, showStarredOnly && styles.hdrBtnActive]}
               accessibilityLabel="Toggle starred messages"
             >
               <Star
@@ -919,19 +1206,11 @@ export function ChatScreen({
                 fill={showStarredOnly ? colors.warning : 'transparent'}
               />
             </Pressable>
-            <Pressable
-              onPress={() => handleCall('audio')}
-              style={({ pressed }) => [styles.hdrBtn, pressed && styles.pressed]}
-              accessibilityLabel="Audio call"
-            >
-              <Phone size={16} color={colors.textPrimary} />
+            <Pressable onPress={() => handleCall('audio')} style={styles.hdrBtn} accessibilityLabel="Audio call">
+              <Phone size={15} color={colors.textPrimary} />
             </Pressable>
-            <Pressable
-              onPress={() => handleCall('video')}
-              style={({ pressed }) => [styles.hdrBtn, pressed && styles.pressed]}
-              accessibilityLabel="Video call"
-            >
-              <Video size={16} color={colors.textPrimary} />
+            <Pressable onPress={() => handleCall('video')} style={styles.hdrBtn} accessibilityLabel="Video call">
+              <Video size={15} color={colors.textPrimary} />
             </Pressable>
           </View>
         ) : (
@@ -941,6 +1220,54 @@ export function ChatScreen({
           </View>
         )}
       </View>
+
+      {peer && searchOpen && (
+        <View style={styles.searchBar}>
+          <TextInput
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder="Search full chat history..."
+            placeholderTextColor={colors.textMuted}
+            autoFocus
+            style={styles.searchInput}
+          />
+          {searchResults.length > 0 && (
+            <Text style={styles.searchCount}>
+              {searchCursor + 1}/{searchResults.length}
+            </Text>
+          )}
+          <Pressable onPress={() => stepSearch(-1)} hitSlop={6}>
+            <ChevronUp size={18} color={colors.textPrimary} />
+          </Pressable>
+          <Pressable onPress={() => stepSearch(1)} hitSlop={6}>
+            <ChevronDown size={18} color={colors.textPrimary} />
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              setSearchOpen(false);
+              setSearchQuery('');
+            }}
+            hitSlop={6}
+          >
+            <X size={16} color={colors.textSecondary} />
+          </Pressable>
+        </View>
+      )}
+
+      {peer && pinnedMessages.length > 0 && !searchOpen && (
+        <Pressable
+          onPress={() => jumpToId(pinnedMessages[0].id)}
+          style={styles.pinBar}
+        >
+          <Pin size={13} color={colors.warning} />
+          <Text style={styles.pinBarText} numberOfLines={1}>
+            {pinnedMessages[0].text}
+          </Text>
+          {pinnedMessages.length > 1 && (
+            <Text style={styles.pinCount}>{pinnedMessages.length} pinned</Text>
+          )}
+        </Pressable>
+      )}
 
       {!peer ? (
         <View style={styles.pairContainer}>
@@ -952,26 +1279,18 @@ export function ChatScreen({
             <Text style={styles.pairBody}>
               Create a one-time invite code or enter your contact&apos;s code to start an encrypted chat.
             </Text>
-
             {generatedCode && (
               <View style={styles.codeBox}>
                 <Text style={styles.codeLabel}>INVITE CODE (15 MIN)</Text>
                 <Text style={styles.codeValue}>{generatedCode}</Text>
               </View>
             )}
-
-            <Pressable
-              onPress={handleGenerateInvite}
-              disabled={isPairingBusy}
-              style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed]}
-            >
+            <Pressable onPress={handleGenerateInvite} disabled={isPairingBusy} style={styles.primaryBtn}>
               <Text style={styles.primaryBtnText}>
                 {isPairingBusy ? 'CONNECTING...' : 'GENERATE CODE'}
               </Text>
             </Pressable>
-
             <View style={styles.divider} />
-
             <View style={styles.codeInputRow}>
               <TextInput
                 value={pairCodeInput}
@@ -981,18 +1300,14 @@ export function ChatScreen({
                 autoCapitalize="characters"
                 style={styles.codeInput}
               />
-              <Pressable
-                onPress={handleAcceptInvite}
-                disabled={isPairingBusy}
-                style={({ pressed }) => [styles.joinBtn, pressed && styles.pressed]}
-              >
+              <Pressable onPress={handleAcceptInvite} disabled={isPairingBusy} style={styles.joinBtn}>
                 <Text style={styles.joinBtnText}>PAIR</Text>
               </Pressable>
             </View>
           </View>
         </View>
       ) : (
-        <>
+        <View style={styles.chatArea}>
           {peer.keyChanged && (
             <Pressable onPress={handleAcceptKeyChange} style={styles.keyWarningBanner}>
               <Text style={styles.keyWarningText}>
@@ -1000,6 +1315,7 @@ export function ChatScreen({
               </Text>
             </Pressable>
           )}
+
           <FlatList
             ref={listRef}
             data={filteredMessages}
@@ -1011,16 +1327,26 @@ export function ChatScreen({
             removeClippedSubviews
             viewabilityConfig={viewabilityConfig}
             onViewableItemsChanged={onViewableItemsChanged}
+            onScrollToIndexFailed={() => {}}
+            scrollEventThrottle={100}
+            onScroll={(e) => {
+              const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+              const distFromBottom = contentSize.height - layoutMeasurement.height - contentOffset.y;
+              const atBottom = distFromBottom < 120;
+              nearBottomRef.current = atBottom;
+              if (atBottom) {
+                setShowDownArrow(false);
+                setUnreadBelowCount(0);
+              } else if (distFromBottom > 320) {
+                setShowDownArrow(true);
+              }
+            }}
             contentContainerStyle={
               filteredMessages.length === 0 ? styles.emptyChatWrap : styles.chatList
             }
             ListHeaderComponent={
               !showStarredOnly && hasMoreMessages ? (
-                <Pressable
-                  onPress={handleLoadOlder}
-                  disabled={loadingOlder}
-                  style={styles.loadOlderBtn}
-                >
+                <Pressable onPress={handleLoadOlder} disabled={loadingOlder} style={styles.loadOlderBtn}>
                   <Text style={styles.loadOlderText}>
                     {loadingOlder ? 'Loading...' : 'Load older messages'}
                   </Text>
@@ -1035,11 +1361,31 @@ export function ChatScreen({
                 <Text style={styles.emptyChatSub}>
                   {showStarredOnly
                     ? 'Long-press any message and tap Star to pin it here.'
-                    : 'Swipe right on any message to reply, or long-press for edit, star, and delete.'}
+                    : 'Swipe right to reply, long-press to react, edit, pin, star, or delete.'}
                 </Text>
               </View>
             }
           />
+
+          {showDownArrow && (
+            <Pressable
+              onPress={() => {
+                setShowDownArrow(false);
+                setUnreadBelowCount(0);
+                setUnreadDividerId(null);
+                listRef.current?.scrollToEnd({ animated: true });
+              }}
+              style={styles.downArrowBtn}
+              accessibilityLabel="Jump to latest messages"
+            >
+              {unreadBelowCount > 0 && (
+                <View style={styles.unreadPill}>
+                  <Text style={styles.unreadPillText}>{unreadBelowCount}</Text>
+                </View>
+              )}
+              <ArrowDown size={18} color={colors.accentText} />
+            </Pressable>
+          )}
 
           {(replyTarget || editingTarget) && (
             <View style={styles.replyBar}>
@@ -1069,33 +1415,33 @@ export function ChatScreen({
           <View style={styles.composer}>
             {isRecordingVoice ? (
               <>
-                <Pressable
-                  onPress={handleCancelVoice}
-                  style={({ pressed }) => [styles.cancelVoiceBtn, pressed && styles.pressed]}
-                  accessibilityLabel="Cancel voice message"
-                >
+                <Pressable onPress={handleCancelVoice} style={styles.cancelVoiceBtn}>
                   <Trash2 size={18} color={colors.danger} />
                 </Pressable>
                 <View style={styles.recordingBar}>
                   <View style={styles.recDot} />
-                  <Text style={styles.recText}>Recording {formatRecTime(voiceSec)}</Text>
+                  <Text style={styles.recText}>{formatRecTime(voiceSec)}</Text>
+                  <Pressable
+                    onPress={() => setVoiceIsMoment((v) => !v)}
+                    style={[styles.voiceMomentChip, voiceIsMoment && styles.voiceMomentActive]}
+                  >
+                    <Clock size={11} color={voiceIsMoment ? colors.accentText : colors.warning} />
+                    <Text style={[styles.voiceMomentText, voiceIsMoment && styles.voiceMomentTextActive]}>
+                      {voiceIsMoment ? '24h' : 'Keep'}
+                    </Text>
+                  </Pressable>
                 </View>
-                <Pressable
-                  onPress={handleSendVoice}
-                  style={({ pressed }) => [styles.sendBtn, pressed && styles.pressed]}
-                  accessibilityLabel="Send voice message"
-                >
+                <Pressable onPress={handleSendVoice} style={styles.sendBtn}>
                   <Send size={16} color={colors.accentText} />
                 </Pressable>
               </>
             ) : (
               <>
-                <Pressable
-                  onPress={onOpenSnap}
-                  style={({ pressed }) => [styles.composerIconBtn, pressed && styles.pressed]}
-                  accessibilityLabel="Open camera"
-                >
+                <Pressable onPress={onOpenSnap} style={styles.composerIconBtn} accessibilityLabel="Open camera">
                   <Camera size={18} color={colors.textPrimary} />
+                </Pressable>
+                <Pressable onPress={handlePickGallerySend} style={styles.composerIconBtn} accessibilityLabel="Send from gallery">
+                  <ImageIcon size={17} color={colors.textPrimary} />
                 </Pressable>
                 <TextInput
                   value={draft}
@@ -1107,29 +1453,21 @@ export function ChatScreen({
                   style={styles.input}
                 />
                 {draft.trim() ? (
-                  <Pressable
-                    onPress={handleSend}
-                    style={({ pressed }) => [styles.sendBtn, pressed && styles.pressed]}
-                    accessibilityLabel="Send message"
-                  >
+                  <Pressable onPress={handleSend} style={styles.sendBtn} accessibilityLabel="Send message">
                     <Send size={16} color={colors.accentText} />
                   </Pressable>
                 ) : (
-                  <Pressable
-                    onPress={handleStartVoice}
-                    style={({ pressed }) => [styles.composerIconBtn, pressed && styles.pressed]}
-                    accessibilityLabel="Record voice message"
-                  >
+                  <Pressable onPress={handleStartVoice} style={styles.composerIconBtn} accessibilityLabel="Record voice message">
                     <Mic size={18} color={colors.textPrimary} />
                   </Pressable>
                 )}
               </>
             )}
           </View>
-        </>
+        </View>
       )}
 
-      {/* Long-press Message Action Sheet */}
+      {/* Long-press Action Sheet with Emoji Reactions */}
       <Modal
         visible={Boolean(actionTarget)}
         transparent
@@ -1138,9 +1476,13 @@ export function ChatScreen({
       >
         <Pressable style={styles.sheetBackdrop} onPress={() => setActionTarget(null)}>
           <View style={styles.sheetCard}>
-            <Text style={styles.sheetPreview} numberOfLines={2}>
-              {actionTarget?.text}
-            </Text>
+            <View style={styles.emojiBar}>
+              {REACTION_EMOJIS.map((emoji) => (
+                <Pressable key={emoji} onPress={() => handleReact(emoji)} style={styles.emojiBtn}>
+                  <Text style={styles.emojiChar}>{emoji}</Text>
+                </Pressable>
+              ))}
+            </View>
             <View style={styles.sheetDivider} />
             <Pressable
               style={styles.sheetRow}
@@ -1156,6 +1498,12 @@ export function ChatScreen({
               <Pressable style={styles.sheetRow} onPress={handleActionEdit}>
                 <Pencil size={18} color={colors.textPrimary} />
                 <Text style={styles.sheetText}>Edit</Text>
+              </Pressable>
+            )}
+            {!actionTarget?.isMoment && (
+              <Pressable style={styles.sheetRow} onPress={handleActionPin}>
+                <Pin size={18} color={actionTarget?.pinned ? colors.warning : colors.textPrimary} />
+                <Text style={styles.sheetText}>{actionTarget?.pinned ? 'Unpin' : 'Pin (max 3)'}</Text>
               </Pressable>
             )}
             <Pressable style={styles.sheetRow} onPress={handleActionStar}>
@@ -1176,12 +1524,7 @@ export function ChatScreen({
 
       <MediaViewerModal media={viewerMedia} onClose={() => setViewerMedia(null)} />
 
-      <Modal
-        visible={serverModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setServerModalVisible(false)}
-      >
+      <Modal visible={serverModalVisible} transparent animationType="fade" onRequestClose={() => setServerModalVisible(false)}>
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
@@ -1207,11 +1550,7 @@ export function ChatScreen({
               style={styles.modalInput}
             />
             {serverError ? <Text style={styles.modalError}>{serverError}</Text> : null}
-            <Pressable
-              onPress={handleSaveServerAndContinue}
-              disabled={serverSaving}
-              style={({ pressed }) => [styles.primaryBtn, pressed && styles.pressed]}
-            >
+            <Pressable onPress={handleSaveServerAndContinue} disabled={serverSaving} style={styles.primaryBtn}>
               <Text style={styles.primaryBtnText}>
                 {serverSaving ? 'CONNECTING...' : 'CONNECT & CONTINUE'}
               </Text>
@@ -1224,32 +1563,24 @@ export function ChatScreen({
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.bgPrimary,
-  },
+  container: { flex: 1, backgroundColor: colors.bgPrimary },
+  wallpaperScrim: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.58)' },
+  chatArea: { flex: 1, position: 'relative' },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 2,
     backgroundColor: colors.bgSecondary,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  headerLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-  },
-  headerActions: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
+  headerLeft: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm + 2, flex: 1 },
+  headerActions: { flexDirection: 'row', gap: 6 },
   hdrBtn: {
-    width: 38,
-    height: 38,
+    width: 34,
+    height: 34,
     borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
@@ -1257,40 +1588,23 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  hdrBtnActive: {
-    borderColor: colors.warning,
-  },
+  hdrBtnActive: { borderColor: colors.warning },
   avatar: {
-    width: 40,
-    height: 40,
+    width: 38,
+    height: 38,
     borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
     borderColor: colors.borderStrong,
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
-  title: {
-    fontSize: 17,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    letterSpacing: -0.3,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginTop: 2,
-  },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: radius.full,
-  },
-  subtitle: {
-    fontSize: 11,
-    color: colors.textSecondary,
-  },
+  avatarImg: { width: '100%', height: '100%' },
+  title: { fontSize: 16, fontWeight: '700', color: colors.textPrimary, letterSpacing: -0.3 },
+  statusRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 1 },
+  statusDot: { width: 6, height: 6, borderRadius: radius.full },
+  subtitle: { fontSize: 11, color: colors.textSecondary },
   verifiedBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1302,17 +1616,40 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.borderStrong,
   },
-  verifiedText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    letterSpacing: 0.4,
+  verifiedText: { fontSize: 10, fontWeight: '700', color: colors.textPrimary },
+  searchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    backgroundColor: colors.bgSecondary,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
   },
-  pairContainer: {
+  searchInput: {
     flex: 1,
-    justifyContent: 'center',
-    padding: spacing.xl,
+    minHeight: 36,
+    backgroundColor: colors.card,
+    borderRadius: radius.full,
+    paddingHorizontal: spacing.md,
+    color: colors.textPrimary,
+    fontSize: 13,
   },
+  searchCount: { fontSize: 11, color: colors.textSecondary, fontVariant: ['tabular-nums'] },
+  pinBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 7,
+    backgroundColor: colors.bgSecondary,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  pinBarText: { flex: 1, fontSize: 12, color: colors.textPrimary },
+  pinCount: { fontSize: 10, color: colors.warning, fontWeight: '700' },
+  pairContainer: { flex: 1, justifyContent: 'center', padding: spacing.xl },
   pairCard: {
     backgroundColor: colors.card,
     borderWidth: 1,
@@ -1332,20 +1669,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginBottom: spacing.md,
   },
-  pairTitle: {
-    fontSize: 19,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    letterSpacing: -0.3,
-  },
-  pairBody: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    textAlign: 'center',
-    marginTop: spacing.xs,
-    marginBottom: spacing.lg,
-    lineHeight: 18,
-  },
+  pairTitle: { fontSize: 19, fontWeight: '700', color: colors.textPrimary },
+  pairBody: { fontSize: 12, color: colors.textSecondary, textAlign: 'center', marginTop: spacing.xs, marginBottom: spacing.lg, lineHeight: 18 },
   codeBox: {
     width: '100%',
     backgroundColor: colors.bgPrimary,
@@ -1356,316 +1681,77 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: spacing.md,
   },
-  codeLabel: {
-    fontSize: 9,
-    fontWeight: '700',
-    color: colors.textSecondary,
-    letterSpacing: 1.2,
-  },
-  codeValue: {
-    fontSize: 26,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    letterSpacing: 5,
-    marginTop: 4,
-    fontVariant: ['tabular-nums'],
-  },
-  primaryBtn: {
-    width: '100%',
-    backgroundColor: colors.accent,
-    borderRadius: radius.full,
-    paddingVertical: spacing.md + 1,
-    alignItems: 'center',
-  },
-  primaryBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.accentText,
-    letterSpacing: 0.8,
-  },
-  divider: {
-    width: '100%',
-    height: 1,
-    backgroundColor: colors.border,
-    marginVertical: spacing.lg,
-  },
-  codeInputRow: {
-    flexDirection: 'row',
-    width: '100%',
-    gap: spacing.sm,
-  },
-  codeInput: {
-    flex: 1,
-    height: 44,
-    backgroundColor: colors.bgPrimary,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.full,
-    paddingHorizontal: spacing.lg,
-    color: colors.textPrimary,
-    fontSize: 13,
-  },
-  joinBtn: {
-    height: 44,
-    paddingHorizontal: spacing.xl,
-    borderRadius: radius.full,
-    backgroundColor: colors.cardElevated,
-    borderWidth: 1,
-    borderColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  joinBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    letterSpacing: 0.8,
-  },
-  chatList: {
-    padding: spacing.lg,
-    gap: spacing.sm,
-  },
-  emptyChatWrap: {
-    flexGrow: 1,
-    justifyContent: 'center',
-    padding: spacing.xl,
-  },
-  emptyChatCard: {
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.lg,
-    padding: spacing.xl,
-    alignItems: 'center',
-  },
-  emptyChatTitle: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  emptyChatSub: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    textAlign: 'center',
-    marginTop: spacing.xs,
-    lineHeight: 18,
-  },
-  replyBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.bgSecondary,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-  },
-  replyBarTextWrap: {
-    flex: 1,
-  },
-  replyBarLabel: {
-    fontSize: 9,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-    color: colors.textPrimary,
-  },
-  replyBarPreview: {
-    fontSize: 12,
-    color: colors.textSecondary,
-  },
-  replyClose: {
-    padding: 6,
-  },
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    backgroundColor: colors.bgSecondary,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  composerIconBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: radius.full,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  input: {
-    flex: 1,
-    maxHeight: 112,
-    minHeight: 42,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.lg,
-    paddingHorizontal: spacing.lg,
-    paddingTop: 10,
-    paddingBottom: 10,
-    color: colors.textPrimary,
-    fontSize: 14.5,
-  },
-  sendBtn: {
+  codeLabel: { fontSize: 9, fontWeight: '700', color: colors.textSecondary, letterSpacing: 1.2 },
+  codeValue: { fontSize: 24, fontWeight: '800', color: colors.textPrimary, letterSpacing: 4, marginTop: 4, fontVariant: ['tabular-nums'] },
+  primaryBtn: { width: '100%', backgroundColor: colors.accent, borderRadius: radius.full, paddingVertical: spacing.md + 1, alignItems: 'center' },
+  primaryBtnText: { fontSize: 12, fontWeight: '700', color: colors.accentText, letterSpacing: 0.8 },
+  divider: { width: '100%', height: 1, backgroundColor: colors.border, marginVertical: spacing.lg },
+  codeInputRow: { flexDirection: 'row', width: '100%', gap: spacing.sm },
+  codeInput: { flex: 1, minHeight: 44, backgroundColor: colors.bgPrimary, borderWidth: 1, borderColor: colors.borderStrong, borderRadius: radius.full, paddingHorizontal: spacing.lg, color: colors.textPrimary, fontSize: 13 },
+  joinBtn: { minHeight: 44, paddingHorizontal: spacing.xl, borderRadius: radius.full, backgroundColor: colors.cardElevated, borderWidth: 1, borderColor: colors.accent, alignItems: 'center', justifyContent: 'center' },
+  joinBtnText: { fontSize: 12, fontWeight: '700', color: colors.textPrimary },
+  chatList: { padding: spacing.lg, gap: spacing.sm },
+  emptyChatWrap: { flexGrow: 1, justifyContent: 'center', padding: spacing.xl },
+  emptyChatCard: { backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, borderRadius: radius.lg, padding: spacing.xl, alignItems: 'center' },
+  emptyChatTitle: { fontSize: 15, fontWeight: '600', color: colors.textPrimary },
+  emptyChatSub: { fontSize: 12, color: colors.textSecondary, textAlign: 'center', marginTop: spacing.xs, lineHeight: 18 },
+  downArrowBtn: {
+    position: 'absolute',
+    right: spacing.lg,
+    bottom: 74,
     width: 42,
     height: 42,
     borderRadius: radius.full,
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
+    elevation: 4,
   },
-  cancelVoiceBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: radius.full,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: 'rgba(239, 68, 68, 0.45)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  recordingBar: {
-    flex: 1,
-    height: 42,
-    borderRadius: radius.full,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.lg,
-  },
-  recDot: {
-    width: 8,
-    height: 8,
-    borderRadius: radius.full,
+  unreadPill: {
+    position: 'absolute',
+    top: -8,
+    right: -4,
     backgroundColor: colors.danger,
-  },
-  recText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  sheetBackdrop: {
-    flex: 1,
-    backgroundColor: colors.overlay,
-    justifyContent: 'flex-end',
-    padding: spacing.lg,
-  },
-  sheetCard: {
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.xl,
-    padding: spacing.lg,
-    gap: spacing.xs,
-  },
-  sheetPreview: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    paddingHorizontal: spacing.sm,
-    paddingBottom: spacing.xs,
-  },
-  sheetDivider: {
-    height: 1,
-    backgroundColor: colors.border,
-    marginBottom: spacing.xs,
-  },
-  sheetRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.sm,
-  },
-  sheetText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: colors.overlay,
-    justifyContent: 'center',
-    padding: spacing.xl,
-  },
-  modalCard: {
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.xl,
-    padding: spacing.xl,
-    gap: spacing.md,
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  modalTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  modalTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  modalBody: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    lineHeight: 18,
-  },
-  modalInput: {
-    height: 46,
-    backgroundColor: colors.bgPrimary,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
     borderRadius: radius.full,
-    paddingHorizontal: spacing.lg,
-    color: colors.textPrimary,
-    fontSize: 13,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
   },
-  modalError: {
-    fontSize: 12,
-    color: colors.danger,
-  },
-  keyWarningBanner: {
-    backgroundColor: 'rgba(245, 158, 11, 0.14)',
-    borderBottomWidth: 1,
-    borderBottomColor: colors.warning,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-  },
-  keyWarningText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.warning,
-    textAlign: 'center',
-  },
-  loadOlderBtn: {
-    alignSelf: 'center',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.xs + 2,
-    marginBottom: spacing.sm,
-    borderRadius: radius.full,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  loadOlderText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  pressed: {
-    opacity: 0.78,
-  },
+  unreadPillText: { fontSize: 10, fontWeight: '700', color: '#FFFFFF' },
+  replyBar: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.bgSecondary, borderTopWidth: 1, borderTopColor: colors.border, paddingHorizontal: spacing.lg, paddingVertical: spacing.sm },
+  replyBarTextWrap: { flex: 1 },
+  replyBarLabel: { fontSize: 9, fontWeight: '700', letterSpacing: 0.8, color: colors.textPrimary },
+  replyBarPreview: { fontSize: 12, color: colors.textSecondary },
+  replyClose: { padding: 6 },
+  composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 6, paddingHorizontal: spacing.sm + 2, paddingVertical: spacing.sm, backgroundColor: colors.bgSecondary, borderTopWidth: 1, borderTopColor: colors.border },
+  composerIconBtn: { width: 38, height: 38, borderRadius: radius.full, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, alignItems: 'center', justifyContent: 'center' },
+  input: { flex: 1, maxHeight: 112, minHeight: 38, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.borderStrong, borderRadius: radius.lg, paddingHorizontal: spacing.md, paddingTop: 9, paddingBottom: 9, color: colors.textPrimary, fontSize: 14.5 },
+  sendBtn: { width: 38, height: 38, borderRadius: radius.full, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center' },
+  cancelVoiceBtn: { width: 38, height: 38, borderRadius: radius.full, backgroundColor: colors.card, borderWidth: 1, borderColor: 'rgba(239, 68, 68, 0.45)', alignItems: 'center', justifyContent: 'center' },
+  recordingBar: { flex: 1, minHeight: 38, borderRadius: radius.full, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.borderStrong, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm, paddingHorizontal: spacing.md },
+  recDot: { width: 8, height: 8, borderRadius: radius.full, backgroundColor: colors.danger },
+  recText: { fontSize: 13, fontWeight: '600', color: colors.textPrimary, fontVariant: ['tabular-nums'], flex: 1 },
+  voiceMomentChip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.full, borderWidth: 1, borderColor: colors.warning },
+  voiceMomentActive: { backgroundColor: colors.warning },
+  voiceMomentText: { fontSize: 10, fontWeight: '700', color: colors.warning },
+  voiceMomentTextActive: { color: colors.accentText },
+  sheetBackdrop: { flex: 1, backgroundColor: colors.overlay, justifyContent: 'flex-end', padding: spacing.lg },
+  sheetCard: { backgroundColor: colors.card, borderWidth: 1, borderColor: colors.borderStrong, borderRadius: radius.xl, padding: spacing.lg, gap: spacing.xs },
+  emojiBar: { flexDirection: 'row', justifyContent: 'space-around', paddingVertical: spacing.xs },
+  emojiBtn: { padding: 6 },
+  emojiChar: { fontSize: 24 },
+  sheetDivider: { height: 1, backgroundColor: colors.border, marginBottom: spacing.xs },
+  sheetRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, paddingVertical: spacing.md, paddingHorizontal: spacing.sm, borderRadius: radius.sm },
+  sheetText: { fontSize: 15, fontWeight: '600', color: colors.textPrimary },
+  modalBackdrop: { flex: 1, backgroundColor: colors.overlay, justifyContent: 'center', padding: spacing.xl },
+  modalCard: { backgroundColor: colors.card, borderWidth: 1, borderColor: colors.borderStrong, borderRadius: radius.xl, padding: spacing.xl, gap: spacing.md },
+  modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  modalTitleRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  modalTitle: { fontSize: 16, fontWeight: '700', color: colors.textPrimary },
+  modalBody: { fontSize: 12, color: colors.textSecondary, lineHeight: 18 },
+  modalInput: { minHeight: 46, backgroundColor: colors.bgPrimary, borderWidth: 1, borderColor: colors.borderStrong, borderRadius: radius.full, paddingHorizontal: spacing.lg, color: colors.textPrimary, fontSize: 13 },
+  modalError: { fontSize: 12, color: colors.danger },
+  keyWarningBanner: { backgroundColor: 'rgba(245, 158, 11, 0.14)', borderBottomWidth: 1, borderBottomColor: colors.warning, paddingHorizontal: spacing.lg, paddingVertical: spacing.sm },
+  keyWarningText: { fontSize: 12, fontWeight: '600', color: colors.warning, textAlign: 'center' },
+  loadOlderBtn: { alignSelf: 'center', paddingHorizontal: spacing.lg, paddingVertical: spacing.xs + 2, marginBottom: spacing.sm, borderRadius: radius.full, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.borderStrong },
+  loadOlderText: { fontSize: 11, fontWeight: '600', color: colors.textSecondary },
 });
