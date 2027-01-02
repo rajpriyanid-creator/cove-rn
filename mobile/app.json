@@ -2,7 +2,7 @@
   "expo": {
     "name": "Cove",
     "slug": "cove-private-messenger",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#000000",
@@ -18,7 +18,7 @@
     },
     "android": {
       "package": "app.cove.messenger",
-      "versionCode": 6,
+      "versionCode": 7,
       "backgroundColor": "#000000",
       "allowBackup": false,
       "softwareKeyboardLayoutMode": "resize",

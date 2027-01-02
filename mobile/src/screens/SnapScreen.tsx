@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Image,
   Pressable,
@@ -64,7 +65,14 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
   const [mode, setMode] = useState<'picture' | 'video'>('picture');
   const [isRecording, setIsRecording] = useState(false);
   const [recSec, setRecSec] = useState(0);
+  const [camReady, setCamReady] = useState(false);
   const [captured, setCaptured] = useState<{ uri: string; kind: 'photo' | 'video' } | null>(null);
+
+  useEffect(() => {
+    if (!isFocused) {
+      setCamReady(false);
+    }
+  }, [isFocused]);
 
   useEffect(() => {
     if (!isFocused && isRecording) {
@@ -251,14 +259,22 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
     <View style={styles.container}>
       {/* Unmount CameraView when leaving Snap tab so WebRTC video calls can acquire the camera */}
       {isFocused ? (
-        <CameraView
-          ref={cameraRef}
-          style={StyleSheet.absoluteFill}
-          facing={facing}
-          flash={flash}
-          enableTorch={mode === 'video' && flash === 'on'}
-          mode={mode}
-        />
+        <>
+          <CameraView
+            ref={cameraRef}
+            style={StyleSheet.absoluteFill}
+            facing={facing}
+            flash={flash}
+            enableTorch={mode === 'video' && flash === 'on'}
+            mode={mode}
+            onCameraReady={() => setCamReady(true)}
+          />
+          {!camReady && (
+            <View style={styles.cameraPaused}>
+              <ActivityIndicator size="small" color={colors.accent} />
+            </View>
+          )}
+        </>
       ) : (
         <View style={styles.cameraPaused} />
       )}
@@ -334,6 +350,8 @@ const styles = StyleSheet.create({
   cameraPaused: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: colors.bgPrimary,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   permissionWrap: {
     flex: 1,

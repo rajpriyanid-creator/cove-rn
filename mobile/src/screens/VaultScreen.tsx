@@ -16,7 +16,6 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import {
   Bookmark,
-  FileAudio,
   FolderPlus,
   Heart,
   Image as ImageIcon,
@@ -240,7 +239,12 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
                   <Play size={22} color={colors.accentText} fill={colors.accentText} />
                 </View>
               ) : (
-                <FileAudio size={26} color={colors.textPrimary} />
+                <View style={styles.audioTile}>
+                  <View style={styles.playOverlay}>
+                    <Play size={18} color={colors.accentText} fill={colors.accentText} />
+                  </View>
+                  <Text style={styles.audioTag}>AUDIO</Text>
+                </View>
               )}
             </View>
           )}
@@ -473,7 +477,9 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   filterBar: {
-    maxHeight: 46,
+    height: 50,
+    flexGrow: 0,
+    flexShrink: 0,
     marginTop: spacing.sm,
   },
   filterContent: {
@@ -482,8 +488,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   chip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
+    paddingHorizontal: spacing.md + 2,
+    paddingVertical: 8,
     borderRadius: radius.full,
     backgroundColor: colors.card,
     borderWidth: 1,
@@ -543,6 +549,16 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  audioTile: {
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  audioTag: {
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 1,
+    color: colors.textSecondary,
   },
   dirBadge: {
     position: 'absolute',

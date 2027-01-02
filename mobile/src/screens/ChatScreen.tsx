@@ -6,7 +6,6 @@ import {
   Modal,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -62,16 +61,6 @@ import {
 import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
 
-type ChatFilter = 'all' | 'sent' | 'received' | 'media' | 'starred';
-
-const CHAT_FILTERS: { key: ChatFilter; label: string }[] = [
-  { key: 'all', label: 'ALL' },
-  { key: 'sent', label: 'SENT' },
-  { key: 'received', label: 'RECEIVED' },
-  { key: 'media', label: 'MEDIA' },
-  { key: 'starred', label: 'STARRED' },
-];
-
 interface ChatScreenProps {
   onOpenSnap?: () => void;
   pendingSnap?: { id: string; uri: string; kind: 'photo' | 'video' } | null;
@@ -113,7 +102,7 @@ export function ChatScreen({
   });
   const [peer, setPeer] = useState<PairedPeer | null>(null);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
-  const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
+  const [showStarredOnly, setShowStarredOnly] = useState(false);
   const [draft, setDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<StoredMessage | null>(null);
   const [editingTarget, setEditingTarget] = useState<StoredMessage | null>(null);
@@ -155,7 +144,7 @@ export function ChatScreen({
       const grew = list.length > msgCountRef.current;
       msgCountRef.current = list.length;
       setMessages(list);
-      if (grew && chatFilter === 'all') {
+      if (grew && !showStarredOnly) {
         requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
       }
       if (s.readReceipts && relayClient.isRegistered) {
@@ -173,7 +162,7 @@ export function ChatScreen({
       setPeerTyping(false);
     }
     setHydrated(true);
-  }, [onPeerChanged, chatFilter]);
+  }, [onPeerChanged, showStarredOnly]);
 
   useEffect(() => {
     hydrate();
@@ -263,12 +252,9 @@ export function ChatScreen({
   }, [pendingSnap, hydrated, onConsumePendingSnap]);
 
   const filteredMessages = useMemo(() => {
-    if (chatFilter === 'all') return messages;
-    if (chatFilter === 'sent') return messages.filter((m) => m.direction === 'sent');
-    if (chatFilter === 'received') return messages.filter((m) => m.direction === 'received');
-    if (chatFilter === 'starred') return messages.filter((m) => m.starred);
-    return messages.filter((m) => Boolean(m.mediaId || m.mediaKind));
-  }, [messages, chatFilter]);
+    if (showStarredOnly) return messages.filter((m) => m.starred);
+    return messages;
+  }, [messages, showStarredOnly]);
 
   const runInvite = useCallback(async () => {
     setIsPairingBusy(true);
@@ -729,6 +715,24 @@ export function ChatScreen({
         {peer ? (
           <View style={styles.headerActions}>
             <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setShowStarredOnly((v) => !v);
+              }}
+              style={({ pressed }) => [
+                styles.hdrBtn,
+                showStarredOnly && styles.hdrBtnActive,
+                pressed && styles.pressed,
+              ]}
+              accessibilityLabel="Toggle starred messages"
+            >
+              <Star
+                size={15}
+                color={showStarredOnly ? colors.warning : colors.textPrimary}
+                fill={showStarredOnly ? colors.warning : 'transparent'}
+              />
+            </Pressable>
+            <Pressable
               onPress={() => handleCall('audio')}
               style={({ pressed }) => [styles.hdrBtn, pressed && styles.pressed]}
               accessibilityLabel="Audio call"
@@ -802,31 +806,6 @@ export function ChatScreen({
         </View>
       ) : (
         <>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.filterBarScroll}
-            contentContainerStyle={styles.filterBar}
-          >
-            {CHAT_FILTERS.map((f) => {
-              const active = chatFilter === f.key;
-              return (
-                <Pressable
-                  key={f.key}
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    setChatFilter(f.key);
-                  }}
-                  style={[styles.filterChip, active && styles.filterChipActive]}
-                >
-                  <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
-                    {f.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-
           <FlatList
             ref={listRef}
             data={filteredMessages}
@@ -841,12 +820,12 @@ export function ChatScreen({
             ListEmptyComponent={
               <View style={styles.emptyChatCard}>
                 <Text style={styles.emptyChatTitle}>
-                  {chatFilter === 'all' ? 'End-to-end encrypted' : 'No matching messages'}
+                  {showStarredOnly ? 'No starred messages' : 'End-to-end encrypted'}
                 </Text>
                 <Text style={styles.emptyChatSub}>
-                  {chatFilter === 'all'
-                    ? 'Swipe right on any message to reply, or long-press for edit, star, and delete.'
-                    : `No ${chatFilter} messages yet.`}
+                  {showStarredOnly
+                    ? 'Long-press any message and tap Star to pin it here.'
+                    : 'Swipe right on any message to reply, or long-press for edit, star, and delete.'}
                 </Text>
               </View>
             }
@@ -1068,6 +1047,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  hdrBtnActive: {
+    borderColor: colors.warning,
+  },
   avatar: {
     width: 40,
     height: 40,
@@ -1115,40 +1097,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: colors.textPrimary,
     letterSpacing: 0.4,
-  },
-  filterBarScroll: {
-    maxHeight: 48,
-    backgroundColor: colors.bgSecondary,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-  },
-  filterBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-  },
-  filterChip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-    borderRadius: radius.full,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  filterChipActive: {
-    backgroundColor: colors.accent,
-    borderColor: colors.accent,
-  },
-  filterChipText: {
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-    color: colors.textSecondary,
-  },
-  filterChipTextActive: {
-    color: colors.accentText,
   },
   pairContainer: {
     flex: 1,

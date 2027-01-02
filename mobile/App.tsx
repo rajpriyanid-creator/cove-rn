@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
 import * as ScreenCapture from 'expo-screen-capture';
@@ -78,6 +79,20 @@ const CoveBottomTabBar = React.memo(function CoveBottomTabBar({
   navigation,
 }: MaterialTopTabBarProps) {
   const insets = useSafeAreaInsets();
+  const [kbOpen, setKbOpen] = useState(false);
+
+  useEffect(() => {
+    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const s1 = Keyboard.addListener(showEv, () => setKbOpen(true));
+    const s2 = Keyboard.addListener(hideEv, () => setKbOpen(false));
+    return () => {
+      s1.remove();
+      s2.remove();
+    };
+  }, []);
+
+  if (kbOpen) return null;
   const bottomPad = Math.max(insets.bottom, 8);
 
   return (
@@ -229,7 +244,7 @@ function CoveNavigator() {
         screenOptions={{
           swipeEnabled: true,
           lazy: true,
-          animationEnabled: true,
+          animationEnabled: false,
         }}
       >
         <Tab.Screen name="Calls">
@@ -275,12 +290,14 @@ function CoveNavigator() {
 
 export default function App() {
   return (
-    <SafeAreaProvider>
-      <StatusBar style="light" backgroundColor={colors.bgPrimary} />
-      <NavigationContainer theme={CovePureBlackTheme}>
-        <CoveNavigator />
-      </NavigationContainer>
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={styles.root}>
+      <SafeAreaProvider>
+        <StatusBar style="light" backgroundColor={colors.bgPrimary} />
+        <NavigationContainer theme={CovePureBlackTheme}>
+          <CoveNavigator />
+        </NavigationContainer>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 

@@ -2,12 +2,12 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Image,
-  PanResponder,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import * as Haptics from 'expo-haptics';
 import { Check, CheckCheck, CornerUpLeft, ImageOff, Play, RotateCw, Star } from 'lucide-react-native';
 import { StoredMessage } from '../core/storage';
@@ -50,19 +50,17 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   const tx = useRef(new Animated.Value(0)).current;
   const triggeredRef = useRef(false);
 
-  const panResponder = useMemo(
+  // Native-thread gesture claims rightward swipe BEFORE Android ViewPager2 steals it into Snap tab
+  const panGesture = useMemo(
     () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
-        onMoveShouldSetPanResponder: (_e, g) =>
-          g.dx > 8 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
-        onMoveShouldSetPanResponderCapture: (_e, g) =>
-          g.dx > 12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
-        onPanResponderTerminationRequest: () => false,
-        onShouldBlockNativeResponder: () => true,
-        onPanResponderMove: (_e, g) => {
-          const raw = Math.max(0, g.dx);
-          const clamped = raw <= REPLY_THRESHOLD ? raw : REPLY_THRESHOLD + (raw - REPLY_THRESHOLD) * 0.3;
+      Gesture.Pan()
+        .runOnJS(true)
+        .activeOffsetX([10, 999])
+        .failOffsetY([-12, 12])
+        .onUpdate((e) => {
+          const raw = Math.max(0, e.translationX);
+          const clamped =
+            raw <= REPLY_THRESHOLD ? raw : REPLY_THRESHOLD + (raw - REPLY_THRESHOLD) * 0.28;
           tx.setValue(Math.min(MAX_DRAG, clamped));
           if (raw >= REPLY_THRESHOLD && !triggeredRef.current) {
             triggeredRef.current = true;
@@ -70,23 +68,29 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
           } else if (raw < REPLY_THRESHOLD && triggeredRef.current) {
             triggeredRef.current = false;
           }
-        },
-        onPanResponderRelease: (_e, g) => {
-          const shouldReply = g.dx >= REPLY_THRESHOLD;
+        })
+        .onEnd((e) => {
+          const shouldReply = e.translationX >= REPLY_THRESHOLD;
           triggeredRef.current = false;
           Animated.spring(tx, {
             toValue: 0,
             useNativeDriver: true,
-            speed: 26,
-            bounciness: 5,
+            speed: 28,
+            bounciness: 4,
           }).start();
           if (shouldReply) onReply(item);
-        },
-        onPanResponderTerminate: () => {
-          triggeredRef.current = false;
-          Animated.spring(tx, { toValue: 0, useNativeDriver: true }).start();
-        },
-      }),
+        })
+        .onFinalize(() => {
+          if (triggeredRef.current) {
+            triggeredRef.current = false;
+          }
+          Animated.spring(tx, {
+            toValue: 0,
+            useNativeDriver: true,
+            speed: 28,
+            bounciness: 4,
+          }).start();
+        }),
     [item, onReply, tx],
   );
 
@@ -113,109 +117,110 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
         <CornerUpLeft size={16} color={colors.textPrimary} />
       </Animated.View>
 
-      <Animated.View
-        {...panResponder.panHandlers}
-        style={[
-          styles.bubbleRow,
-          isSent ? styles.rowEnd : styles.rowStart,
-          { transform: [{ translateX: tx }] },
-        ]}
-      >
-        <Pressable
-          onLongPress={() => {
-            Haptics.selectionAsync().catch(() => {});
-            onOpenActions(item);
-          }}
-          delayLongPress={240}
+      <GestureDetector gesture={panGesture}>
+        <Animated.View
           style={[
-            styles.bubble,
-            isSent ? styles.bubbleSent : styles.bubbleReceived,
-            hasMedia && styles.mediaBubble,
+            styles.bubbleRow,
+            isSent ? styles.rowEnd : styles.rowStart,
+            { transform: [{ translateX: tx }] },
           ]}
         >
-          {item.replyPreview && (
-            <View style={styles.replyQuote}>
-              <Text style={styles.replyQuoteText} numberOfLines={1}>
-                {item.replyPreview}
-              </Text>
-            </View>
-          )}
-
-          {hasMedia && item.mediaId ? (
-            isAudio ? (
-              <VoiceNoteBubble uri={item.mediaId} label={item.text} />
-            ) : (
-              <Pressable
-                onPress={() => !imgFailed && onOpenMedia(item)}
-                onLongPress={() => {
-                  Haptics.selectionAsync().catch(() => {});
-                  onOpenActions(item);
-                }}
-                delayLongPress={240}
-                style={styles.mediaPreviewBox}
-              >
-                {isVideo ? (
-                  <View style={styles.videoTile}>
-                    <View style={styles.playCircle}>
-                      <Play size={22} color={colors.accentText} fill={colors.accentText} />
-                    </View>
-                    <Text style={styles.videoLabel}>Tap to play video</Text>
-                  </View>
-                ) : imgFailed ? (
-                  <View style={styles.missingBox}>
-                    <ImageOff size={22} color={colors.textSecondary} />
-                    <Text style={styles.videoLabel}>Media removed</Text>
-                  </View>
-                ) : (
-                  <Image
-                    source={{ uri: item.mediaId }}
-                    style={styles.photoThumb}
-                    resizeMode="cover"
-                    fadeDuration={0}
-                    onError={() => setImgFailed(true)}
-                  />
-                )}
-              </Pressable>
-            )
-          ) : (
-            <Text style={styles.msgText}>{item.text}</Text>
-          )}
-
-          <View style={styles.msgFooter}>
-            {item.starred && (
-              <Star size={10} color={colors.warning} fill={colors.warning} />
+          <Pressable
+            onLongPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              onOpenActions(item);
+            }}
+            delayLongPress={240}
+            style={[
+              styles.bubble,
+              isSent ? styles.bubbleSent : styles.bubbleReceived,
+              hasMedia && styles.mediaBubble,
+            ]}
+          >
+            {item.replyPreview && (
+              <View style={styles.replyQuote}>
+                <Text style={styles.replyQuoteText} numberOfLines={1}>
+                  {item.replyPreview}
+                </Text>
+              </View>
             )}
-            {item.editedAt != null && <Text style={styles.editedTag}>edited</Text>}
-            {isSent && (item.status === 'failed' || item.status === 'pending') && (
-              <Pressable onPress={() => onRetry(item)} style={styles.retryBtn}>
-                <RotateCw
-                  size={11}
-                  color={item.status === 'failed' ? colors.danger : colors.textMuted}
-                />
-              </Pressable>
-            )}
-            <Text style={styles.msgTime}>{formatMsgTime(item.createdAt)}</Text>
-            {isSent &&
-              (item.status === 'read' || item.status === 'delivered' ? (
-                <CheckCheck
-                  size={12}
-                  color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
-                />
+
+            {hasMedia && item.mediaId ? (
+              isAudio ? (
+                <VoiceNoteBubble uri={item.mediaId} label={item.text} />
               ) : (
-                <Check
-                  size={12}
-                  color={
-                    item.status === 'sent'
-                      ? colors.textSecondary
-                      : item.status === 'failed'
-                        ? colors.danger
-                        : colors.textMuted
-                  }
-                />
-              ))}
-          </View>
-        </Pressable>
-      </Animated.View>
+                <Pressable
+                  onPress={() => !imgFailed && onOpenMedia(item)}
+                  onLongPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    onOpenActions(item);
+                  }}
+                  delayLongPress={240}
+                  style={styles.mediaPreviewBox}
+                >
+                  {isVideo ? (
+                    <View style={styles.videoTile}>
+                      <View style={styles.playCircle}>
+                        <Play size={22} color={colors.accentText} fill={colors.accentText} />
+                      </View>
+                      <Text style={styles.videoLabel}>Tap to play video</Text>
+                    </View>
+                  ) : imgFailed ? (
+                    <View style={styles.missingBox}>
+                      <ImageOff size={22} color={colors.textSecondary} />
+                      <Text style={styles.videoLabel}>Media removed</Text>
+                    </View>
+                  ) : (
+                    <Image
+                      source={{ uri: item.mediaId }}
+                      style={styles.photoThumb}
+                      resizeMode="cover"
+                      fadeDuration={0}
+                      onError={() => setImgFailed(true)}
+                    />
+                  )}
+                </Pressable>
+              )
+            ) : (
+              <Text style={styles.msgText}>{item.text}</Text>
+            )}
+
+            <View style={styles.msgFooter}>
+              {item.starred && (
+                <Star size={10} color={colors.warning} fill={colors.warning} />
+              )}
+              {item.editedAt != null && <Text style={styles.editedTag}>edited</Text>}
+              {isSent && (item.status === 'failed' || item.status === 'pending') && (
+                <Pressable onPress={() => onRetry(item)} style={styles.retryBtn}>
+                  <RotateCw
+                    size={11}
+                    color={item.status === 'failed' ? colors.danger : colors.textMuted}
+                  />
+                </Pressable>
+              )}
+              <Text style={styles.msgTime}>{formatMsgTime(item.createdAt)}</Text>
+              {isSent &&
+                (item.status === 'read' || item.status === 'delivered' ? (
+                  <CheckCheck
+                    size={12}
+                    color={item.status === 'read' ? colors.textPrimary : colors.textSecondary}
+                  />
+                ) : (
+                  <Check
+                    size={12}
+                    color={
+                      item.status === 'sent'
+                        ? colors.textSecondary
+                        : item.status === 'failed'
+                          ? colors.danger
+                          : colors.textMuted
+                    }
+                  />
+                ))}
+            </View>
+          </Pressable>
+        </Animated.View>
+      </GestureDetector>
     </View>
   );
 });
@@ -251,7 +256,7 @@ const styles = StyleSheet.create({
     maxWidth: '82%',
     borderRadius: radius.md,
     paddingHorizontal: spacing.md + 2,
-    paddingVertical: spacing.sm + 1,
+    paddingVertical: spacing.sm + 2,
     borderWidth: 1,
   },
   mediaBubble: {
@@ -324,7 +329,7 @@ const styles = StyleSheet.create({
   msgText: {
     fontSize: 14.5,
     color: colors.textPrimary,
-    lineHeight: 20,
+    lineHeight: 21,
   },
   msgFooter: {
     flexDirection: 'row',

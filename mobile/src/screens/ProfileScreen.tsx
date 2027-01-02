@@ -31,12 +31,10 @@ import {
   getStorageSecurityStatus,
   loadProfile,
   loadSettings,
-  loadTurnCredentials,
   LocalProfile,
   PairedPeer,
   saveProfileField,
   saveSetting,
-  saveTurnCredentials,
   StorageSecurityStatus,
   vacuumDatabase,
 } from '../core/storage';
@@ -61,17 +59,13 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   const [secStatus, setSecStatus] = useState<StorageSecurityStatus | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
-  const [turnUsername, setTurnUsername] = useState('');
-  const [turnCredential, setTurnCredential] = useState('');
-  const [turnSavedNote, setTurnSavedNote] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const [p, s, sec, primary, turn] = await Promise.all([
+    const [p, s, sec, primary] = await Promise.all([
       loadProfile(),
       loadSettings(),
       getStorageSecurityStatus(),
       getPrimaryPeer(),
-      loadTurnCredentials(),
     ]);
     setProfile(p);
     setPeer(primary);
@@ -79,8 +73,6 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     setServerUrl(p.serverUrl);
     setSettings(s);
     setSecStatus(sec);
-    setTurnUsername(turn.username);
-    setTurnCredential(turn.credential);
   }, []);
 
   useEffect(() => {
@@ -90,16 +82,6 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     });
     return unsub;
   }, [load]);
-
-  const handleSaveTurn = async () => {
-    await saveTurnCredentials(turnUsername, turnCredential);
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    setTurnSavedNote(
-      turnUsername.trim() && turnCredential.trim()
-        ? 'Saved securely on this device'
-        : 'Cleared (using server defaults)',
-    );
-  };
 
   const handleSaveProfile = async () => {
     const cleanName = displayName.trim() || 'You';
@@ -293,46 +275,6 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
             <View style={styles.healthRow}>
               <CheckCircle2 size={13} color={colors.textPrimary} />
               <Text style={styles.healthText}>{healthStatus}</Text>
-            </View>
-          )}
-        </View>
-
-        <View style={styles.card}>
-          <View style={styles.cardHeader}>
-            <Server size={16} color={colors.textPrimary} />
-            <Text style={styles.cardTitle}>CALL RELAY (4G / 5G)</Text>
-          </View>
-          <Text style={styles.label}>TURN Username (optional — extra relay alongside server)</Text>
-          <TextInput
-            value={turnUsername}
-            onChangeText={setTurnUsername}
-            placeholder="Paste Metered username"
-            placeholderTextColor={colors.textMuted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={styles.input}
-          />
-          <Text style={styles.label}>TURN Credential / Password</Text>
-          <TextInput
-            value={turnCredential}
-            onChangeText={setTurnCredential}
-            placeholder="Paste Metered password"
-            placeholderTextColor={colors.textMuted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            secureTextEntry
-            style={styles.input}
-          />
-          <Pressable
-            onPress={handleSaveTurn}
-            style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed]}
-          >
-            <Text style={styles.secondaryBtnText}>SAVE CALL CREDENTIALS</Text>
-          </Pressable>
-          {turnSavedNote && (
-            <View style={styles.healthRow}>
-              <CheckCircle2 size={13} color={colors.textPrimary} />
-              <Text style={styles.healthText}>{turnSavedNote}</Text>
             </View>
           )}
         </View>
