@@ -116,6 +116,7 @@ export class CoveRelayClient {
   private registrationSecret = '';
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimeout: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimeout: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
@@ -199,19 +200,32 @@ export class CoveRelayClient {
     return base;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(path: string, init: RequestInit = {}, timeoutMs = 12000): Promise<T> {
     if (!this.serverUrl) {
       throw new Error('Server URL not configured.');
     }
     const isRegEndpoint =
       path === '/api/devices/register' || path.startsWith('/api/auth/nonce');
-    const response = await fetch(`${this.serverUrl}${path}`, {
-      ...init,
-      headers: {
-        ...this.headers(isRegEndpoint),
-        ...((init.headers as Record<string, string> | undefined) ?? {}),
-      },
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(`${this.serverUrl}${path}`, {
+        ...init,
+        signal: controller.signal,
+        headers: {
+          ...this.headers(isRegEndpoint),
+          ...((init.headers as Record<string, string> | undefined) ?? {}),
+        },
+      });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw new Error('Server request timed out.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
     if (
       response.status === 401 &&
       path !== '/api/devices/register' &&
@@ -299,16 +313,42 @@ export class CoveRelayClient {
     });
   }
 
-  async uploadMediaBlob(blobId: string, fileUri: string, recipientDeviceId: string): Promise<void> {
-    const res = await FileSystem.uploadAsync(this.mediaBlobUrl(blobId), fileUri, {
-      httpMethod: 'PUT',
-      uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
-      headers: {
-        ...this.authHeader(),
-        'Content-Type': 'application/octet-stream',
-        'X-Recipient-Id': recipientDeviceId,
+  async uploadMediaBlob(
+    blobId: string,
+    fileUri: string,
+    recipientDeviceId: string,
+    onProgress?: (fraction: number) => void,
+    onCancelHandle?: (cancelFn: () => void) => void,
+  ): Promise<void> {
+    const task = FileSystem.createUploadTask(
+      this.mediaBlobUrl(blobId),
+      fileUri,
+      {
+        httpMethod: 'PUT',
+        uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+        headers: {
+          ...this.authHeader(),
+          'Content-Type': 'application/octet-stream',
+          'X-Recipient-Id': recipientDeviceId,
+        },
       },
-    });
+      (progress) => {
+        if (onProgress && progress.totalBytesExpectedToSend > 0) {
+          onProgress(
+            Math.min(1, progress.totalBytesSent / progress.totalBytesExpectedToSend),
+          );
+        }
+      },
+    );
+    if (onCancelHandle) {
+      onCancelHandle(() => {
+        task.cancelAsync().catch(() => {});
+      });
+    }
+    const res = await task.uploadAsync();
+    if (!res) {
+      throw new Error('Upload cancelled');
+    }
     if (res.status === 401) {
       this.emitAuthError();
     }
@@ -418,6 +458,18 @@ export class CoveRelayClient {
       const ws = new WebSocket(toWsUrl(this.serverUrl));
       this.ws = ws;
 
+      // Handshake timeout: replace stuck CONNECTING sockets cleanly within 10s
+      this.connectTimeout = setTimeout(() => {
+        if (this.ws === ws && this.state !== 'connected') {
+          this.ws = null;
+          try {
+            ws.close();
+          } catch {}
+          this.emitState('disconnected');
+          if (!this.manuallyClosed && !this.authBlocked) this.scheduleReconnect();
+        }
+      }, 10000);
+
       ws.onopen = () => {
         if (this.ws !== ws) return;
         ws.send(
@@ -435,6 +487,10 @@ export class CoveRelayClient {
           const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
           if (!msg || typeof msg !== 'object') return;
           if (msg.type === 'auth:ok') {
+            if (this.connectTimeout) {
+              clearTimeout(this.connectTimeout);
+              this.connectTimeout = null;
+            }
             this.reconnectAttempt = 0;
             this.authBlocked = false;
             this.emitState('connected');
@@ -589,11 +645,14 @@ export class CoveRelayClient {
 
   private scheduleReconnect(): void {
     this.clearReconnect();
-    const delay = Math.min(30000, 2000 * Math.pow(2, this.reconnectAttempt));
-    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 5);
+    // Retry schedule: 1, 2, 4, 8, max 15s (+ small jitter to avoid thundering herd)
+    const steps = [1000, 2000, 4000, 8000, 15000];
+    const base = steps[Math.min(this.reconnectAttempt, steps.length - 1)];
+    const jitter = Math.floor(Math.random() * 400);
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, steps.length - 1);
     this.reconnectTimer = setTimeout(() => {
       if (!this.manuallyClosed && !this.authBlocked) this.connect();
-    }, delay);
+    }, base + jitter);
   }
 
   forceReconnect(): void {
@@ -608,17 +667,30 @@ export class CoveRelayClient {
               this.ws.close();
             } catch {}
           }
-        }, 6000);
+        }, 5000);
       } catch {
         this.connect();
       }
       return;
+    }
+    // Replace any stuck CONNECTING socket immediately instead of returning early
+    if (this.ws) {
+      const stuck = this.ws;
+      this.ws = null;
+      this.clearTimers();
+      try {
+        stuck.close();
+      } catch {}
     }
     this.reconnectAttempt = 0;
     this.connect();
   }
 
   private clearPing(): void {
+    if (this.connectTimeout) {
+      clearTimeout(this.connectTimeout);
+      this.connectTimeout = null;
+    }
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;

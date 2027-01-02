@@ -81,6 +81,7 @@ let registrationKey = '';
 let reauthInFlight = false;
 let outboxInFlight = false;
 let migrationInFlight = false;
+let syncPromise: Promise<{ chatChanged: boolean; vaultChanged: boolean; keyChanged?: boolean }> | null = null;
 const inFlightOutgoing = new Set<string>();
 const inFlightIncoming = new Set<string>();
 const inFlightDownloads = new Set<string>();
@@ -342,6 +343,10 @@ export async function sendEncryptedMessage(
   msg: StoredMessage,
   type: MessagePayload['type'] = 'text',
   mediaKind?: 'photo' | 'video' | 'audio',
+  options?: {
+    onProgress?: (fraction: number) => void;
+    onCancelHandle?: (cancelFn: () => void) => void;
+  },
 ): Promise<'sent' | 'pending'> {
   if (inFlightOutgoing.has(msg.id)) return 'pending';
   if (peer.keyChanged) return 'pending';
@@ -362,6 +367,8 @@ export async function sendEncryptedMessage(
         mediaKind,
         mimeType,
         title: msg.text,
+        onProgress: options?.onProgress,
+        signalCancel: options?.onCancelHandle,
       });
     }
 
@@ -1159,58 +1166,66 @@ export async function syncPendingEnvelopes(): Promise<{
   vaultChanged: boolean;
   keyChanged?: boolean;
 }> {
-  if (!relayClient.isRegistered) return { chatChanged: false, vaultChanged: false };
-  let chatChanged = false;
-  let vaultChanged = false;
-  let keyChanged = false;
-
-  const peerSync = await reconcilePeers();
-  if (peerSync.changed) chatChanged = true;
-  if (peerSync.keyChanged) keyChanged = true;
-
-  try {
-    const pending = await relayClient.fetchPendingEnvelopes();
-    for (const env of pending) {
-      const res = await processIncomingEnvelope(env).catch(() => ({
-        chatChanged: false,
-        vaultChanged: false,
-      }));
-      if (res.chatChanged) chatChanged = true;
-      if (res.vaultChanged) vaultChanged = true;
-    }
-  } catch {
-    // Transient fetch error
+  if (syncPromise) return syncPromise;
+  if (!relayClient.isRegistered) {
+    return { chatChanged: false, vaultChanged: false };
   }
+  syncPromise = (async () => {
+    let chatChanged = false;
+    let vaultChanged = false;
+    let keyChanged = false;
 
-  await flushOutbox().catch(() => {});
+    const peerSync = await reconcilePeers();
+    if (peerSync.changed) chatChanged = true;
+    if (peerSync.keyChanged) keyChanged = true;
 
-  try {
-    const peer = await getPrimaryPeer();
-    if (peer && !peer.keyChanged) {
-      const outgoing = await listPendingOutgoingMessages(peer.deviceId);
-      for (const msg of outgoing) {
-        if (inFlightOutgoing.has(msg.id)) continue;
-        const inferredKind =
-          msg.mediaKind ??
-          (msg.mediaId
-            ? msg.text.toLowerCase().includes('video')
-              ? 'video'
-              : msg.text.toLowerCase().includes('voice')
-                ? 'audio'
-                : 'photo'
-            : undefined);
-        const status = await sendEncryptedMessage(
-          peer,
-          msg,
-          msg.mediaId ? 'snap' : 'text',
-          inferredKind,
-        ).catch(() => 'pending' as const);
-        if (status === 'sent') chatChanged = true;
+    try {
+      const pending = await relayClient.fetchPendingEnvelopes();
+      for (const env of pending) {
+        const res = await processIncomingEnvelope(env).catch(() => ({
+          chatChanged: false,
+          vaultChanged: false,
+        }));
+        if (res.chatChanged) chatChanged = true;
+        if (res.vaultChanged) vaultChanged = true;
       }
+    } catch {
+      // Transient fetch error
     }
-  } catch {
-    // Retry next reconnect
-  }
 
-  return { chatChanged, vaultChanged, keyChanged };
+    await flushOutbox().catch(() => {});
+
+    try {
+      const peer = await getPrimaryPeer();
+      if (peer && !peer.keyChanged) {
+        const outgoing = await listPendingOutgoingMessages(peer.deviceId);
+        for (const msg of outgoing) {
+          if (inFlightOutgoing.has(msg.id)) continue;
+          const inferredKind =
+            msg.mediaKind ??
+            (msg.mediaId
+              ? msg.text.toLowerCase().includes('video')
+                ? 'video'
+                : msg.text.toLowerCase().includes('voice')
+                  ? 'audio'
+                  : 'photo'
+              : undefined);
+          const status = await sendEncryptedMessage(
+            peer,
+            msg,
+            msg.mediaId ? 'snap' : 'text',
+            inferredKind,
+          ).catch(() => 'pending' as const);
+          if (status === 'sent') chatChanged = true;
+        }
+      }
+    } catch {
+      // Retry next reconnect
+    }
+
+    return { chatChanged, vaultChanged, keyChanged };
+  })().finally(() => {
+    syncPromise = null;
+  });
+  return syncPromise;
 }

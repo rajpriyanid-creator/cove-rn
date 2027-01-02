@@ -10,6 +10,7 @@ import * as LocalAuthentication from 'expo-local-authentication';
 import * as Haptics from 'expo-haptics';
 import { Fingerprint, Lock } from 'lucide-react-native';
 import { constantTimeEqualHex, hashPinWithSalt } from '../core/crypto';
+import { wipeViewCache } from '../core/media';
 import { loadAppLockPinMeta, loadSettings } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
 
@@ -23,6 +24,7 @@ export function AppLockGate({
   versionToken?: number;
   children: React.ReactNode;
 }) {
+  const [ready, setReady] = useState(false);
   const [enabled, setEnabled] = useState(false);
   const [biometricEnabled, setBiometricEnabled] = useState(true);
   const [timeoutSec, setTimeoutSec] = useState(60);
@@ -66,8 +68,10 @@ export function AppLockGate({
         hasInitialCheckRef.current = true;
         if (s.appLockEnabled) {
           setLocked(true);
+          wipeViewCache().catch(() => {});
           if (s.appLockBiometric) tryBiometric();
         }
+        setReady(true);
       } else if (!s.appLockEnabled) {
         setLocked(false);
         setPrivacyShield(false);
@@ -94,6 +98,7 @@ export function AppLockGate({
           const elapsedSec = (Date.now() - bgAt) / 1000;
           if (timeoutSec === 0 || elapsedSec >= timeoutSec) {
             setLocked(true);
+            wipeViewCache().catch(() => {});
             setPinInput('');
             if (biometricEnabled) tryBiometric();
           }
@@ -136,6 +141,10 @@ export function AppLockGate({
       setError(`Wrong PIN (${MAX_ATTEMPTS - nextAttempts} left).`);
     }
   };
+
+  if (!ready) {
+    return <View style={styles.root} />;
+  }
 
   return (
     <View style={styles.root}>

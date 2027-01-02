@@ -69,6 +69,7 @@ interface BackupPayloadV1 {
   identity: { ecdhPrivHex: string; ecdsaPrivHex: string };
   appLockPinMeta: AppLockPinMeta | null;
   settings: AppSettings;
+  wallpaperPlainBase64?: string | null;
   peers: PairedPeer[];
   messages: StoredMessage[];
   calls: StoredCall[];
@@ -111,6 +112,13 @@ export async function createEncryptedBackupToFolder(
     }
   }
 
+  let wallpaperPlainBase64: string | null = null;
+  if (snap.settings.chatWallpaper && snap.settings.chatWallpaper.includes('.cove')) {
+    try {
+      wallpaperPlainBase64 = await readVaultFilePlainBase64(snap.settings.chatWallpaper);
+    } catch {}
+  }
+
   const payload: BackupPayloadV1 = {
     formatVersion: 1,
     exportedAt: Date.now(),
@@ -118,6 +126,7 @@ export async function createEncryptedBackupToFolder(
     identity,
     appLockPinMeta,
     settings: snap.settings,
+    wallpaperPlainBase64,
     peers: snap.peers,
     messages: snap.messages,
     calls: snap.calls,
@@ -203,7 +212,14 @@ export async function restoreFromEncryptedBackup(
   }
 
   for (const [k, v] of Object.entries(payload.settings || {})) {
+    if (k === 'chatWallpaper' && payload.wallpaperPlainBase64) continue;
     await saveSetting(k as keyof AppSettings, v as never).catch(() => {});
+  }
+  if (payload.wallpaperPlainBase64) {
+    try {
+      const wpSaved = await writeVaultFileFromPlainBase64('restored_wallpaper', payload.wallpaperPlainBase64);
+      await saveSetting('chatWallpaper', wpSaved.uri);
+    } catch {}
   }
 
   for (const peer of payload.peers || []) {

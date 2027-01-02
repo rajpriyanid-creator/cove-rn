@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, InteractionManager, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
+import * as Network from 'expo-network';
 import * as ScreenCapture from 'expo-screen-capture';
 import {
   DarkTheme,
@@ -26,7 +27,8 @@ import {
 } from 'lucide-react-native';
 import { AppLockGate } from './src/components/AppLockGate';
 import { CallOverlayHost } from './src/components/CallOverlay';
-import { cleanupOrphanedTempFiles, wipeViewCache } from './src/core/media';
+import { coveAlert, CoveDialogHost } from './src/components/CoveDialog';
+import { cleanupOrphanedTempFiles, pruneViewCache } from './src/core/media';
 import {
   configureNotifications,
   showNewMessageNotification,
@@ -165,6 +167,7 @@ function CoveNavigator() {
     uri: string;
     kind: 'photo' | 'video';
     isMoment?: boolean;
+    caption?: string;
   } | null>(null);
   const [jumpToMessageId, setJumpToMessageId] = useState<string | null>(null);
 
@@ -180,13 +183,22 @@ function CoveNavigator() {
   useEffect(() => {
     configureNotifications().catch(() => {});
     webrtcCallManager.setSignalSender(sendEncryptedCallSignal);
-    wipeViewCache().catch(() => {});
-    cleanupOrphanedTempFiles().catch(() => {});
-    runMomentExpirySweep().then((purged) => {
-      if (purged) {
-        setChatRefresh((n) => n + 1);
-        setVaultRefresh((n) => n + 1);
-      }
+    // Defer heavy disk maintenance until after first frame renders so launch is instant
+    const task = InteractionManager.runAfterInteractions(() => {
+      pruneViewCache().catch(() => {});
+      cleanupOrphanedTempFiles().catch(() => {});
+      runMomentExpirySweep().then((purged) => {
+        if (purged) {
+          setChatRefresh((n) => n + 1);
+          setVaultRefresh((n) => n + 1);
+        }
+      });
+      migratePlaintextVaultFiles().then((changed) => {
+        if (changed) {
+          setVaultRefresh((n) => n + 1);
+          setChatRefresh((n) => n + 1);
+        }
+      });
     });
     const momentTimer = setInterval(() => {
       runMomentExpirySweep().then((purged) => {
@@ -196,13 +208,10 @@ function CoveNavigator() {
         }
       });
     }, 60_000);
-    migratePlaintextVaultFiles().then((changed) => {
-      if (changed) {
-        setVaultRefresh((n) => n + 1);
-        setChatRefresh((n) => n + 1);
-      }
-    });
-    return () => clearInterval(momentTimer);
+    return () => {
+      task.cancel();
+      clearInterval(momentTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -223,6 +232,16 @@ function CoveNavigator() {
   }, [profileVersion]);
 
   useEffect(() => {
+    const netSub = Network.addNetworkStateListener((state) => {
+      if (state.isConnected && state.isInternetReachable !== false) {
+        if (!relayClient.isRegistered) {
+          ensureRelaySession().catch(() => {});
+        } else {
+          relayClient.forceReconnect();
+        }
+      }
+    });
+
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         runMomentExpirySweep().then((purged) => {
@@ -231,12 +250,16 @@ function CoveNavigator() {
             setVaultRefresh((n) => n + 1);
           }
         });
-        relayClient.forceReconnect();
+        if (!relayClient.isRegistered) {
+          ensureRelaySession().catch(() => {});
+        } else {
+          relayClient.forceReconnect();
+        }
         syncPendingEnvelopes().then((res) => {
           if (res.chatChanged) setChatRefresh((n) => n + 1);
           if (res.vaultChanged) setVaultRefresh((n) => n + 1);
           if (res.keyChanged) {
-            Alert.alert(
+            coveAlert(
               'Security key changed',
               'Your contact’s encryption key changed. Verify the safety code before trusting new messages.',
             );
@@ -253,7 +276,7 @@ function CoveNavigator() {
             if (res.chatChanged) setChatRefresh((n) => n + 1);
             if (res.vaultChanged) setVaultRefresh((n) => n + 1);
             if (res.keyChanged) {
-              Alert.alert(
+              coveAlert(
                 'Security key changed',
                 'Your contact’s encryption key changed. Verify the safety code before continuing.',
               );
@@ -271,13 +294,13 @@ function CoveNavigator() {
           peerRef.current = saved;
           setChatRefresh((n) => n + 1);
           if (keyChanged) {
-            Alert.alert(
+            coveAlert(
               'Security key changed',
               'Your contact’s encryption key changed. Re-verify safety number before sending messages.',
             );
           }
         } catch {
-          Alert.alert('Pairing error', 'Received invalid peer public keys.');
+          coveAlert('Pairing error', 'Received invalid peer public keys.');
         }
       },
       onPeerRevoked: async (deviceId) => {
@@ -286,7 +309,7 @@ function CoveNavigator() {
           resetSessionCryptoCaches();
           await clearPeers();
           setChatRefresh((n) => n + 1);
-          Alert.alert('Contact unpaired', 'Your paired contact disconnected this chat.');
+          coveAlert('Contact unpaired', 'Your paired contact disconnected this chat.');
         }
       },
       onEnvelope: async (envelope) => {
@@ -318,6 +341,7 @@ function CoveNavigator() {
     });
 
     return () => {
+      netSub.remove();
       appStateSub.remove();
       unsubRelay();
       unsubNotif();
@@ -335,6 +359,7 @@ function CoveNavigator() {
             swipeEnabled: true,
             lazy: true,
             animationEnabled: false,
+            sceneStyle: { backgroundColor: colors.bgPrimary },
           }}
         >
           <Tab.Screen name="Calls">
@@ -344,15 +369,15 @@ function CoveNavigator() {
             {({ navigation }) => (
               <SnapScreen
                 onSavedToVault={handleSavedToVault}
-                onSendToChat={(uri, kind, isMoment) => {
-                  setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment });
+                onSendToChat={(uri, kind, isMoment, caption) => {
+                  setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment, caption });
                   setVaultRefresh((n) => n + 1);
                   navigation.navigate('Chat');
                 }}
               />
             )}
           </Tab.Screen>
-          <Tab.Screen name="Chat">
+          <Tab.Screen name="Chat" options={{ swipeEnabled: false }}>
             {({ navigation }) => (
               <ChatScreen
                 onOpenSnap={() => navigation.navigate('Snap')}
@@ -401,6 +426,7 @@ export default function App() {
         <NavigationContainer theme={CovePureBlackTheme}>
           <CoveNavigator />
         </NavigationContainer>
+        <CoveDialogHost />
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
