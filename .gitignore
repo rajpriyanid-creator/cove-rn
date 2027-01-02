@@ -9,6 +9,7 @@ mobile/.expo/
 *.log
 *.apk
 *.aab
+*.zip
 *.keystore
 *.jks
 .DS_Store
