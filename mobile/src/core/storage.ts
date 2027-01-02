@@ -163,6 +163,8 @@ const SECURE_KEYS = {
   fingerprint: 'cove_fingerprint',
   registrationSecret: 'cove_registration_secret',
   appLockPin: 'cove_app_lock_pin_v1',
+  backupFolderUri: 'cove_backup_folder_uri',
+  backupFileUri: 'cove_backup_file_uri',
 } as const;
 
 const CURRENT_SCHEMA_VERSION = 3;
@@ -469,6 +471,128 @@ export async function loadProfile(): Promise<LocalProfile> {
   };
   cachedProfile = profile;
   return profile;
+}
+
+export async function loadBackupFolderInfo(): Promise<{ folderUri: string | null; fileUri: string | null }> {
+  const [folderUri, fileUri] = await Promise.all([
+    SecureStore.getItemAsync(SECURE_KEYS.backupFolderUri, SECURE_STORE_OPTIONS),
+    SecureStore.getItemAsync(SECURE_KEYS.backupFileUri, SECURE_STORE_OPTIONS),
+  ]);
+  return { folderUri: folderUri || null, fileUri: fileUri || null };
+}
+
+export async function saveBackupFolderInfo(folderUri: string | null, fileUri: string | null): Promise<void> {
+  if (folderUri) await SecureStore.setItemAsync(SECURE_KEYS.backupFolderUri, folderUri, SECURE_STORE_OPTIONS);
+  else await SecureStore.deleteItemAsync(SECURE_KEYS.backupFolderUri, SECURE_STORE_OPTIONS).catch(() => {});
+  if (fileUri) await SecureStore.setItemAsync(SECURE_KEYS.backupFileUri, fileUri, SECURE_STORE_OPTIONS);
+  else await SecureStore.deleteItemAsync(SECURE_KEYS.backupFileUri, SECURE_STORE_OPTIONS).catch(() => {});
+}
+
+export async function exportDatabaseSnapshot(): Promise<{
+  peers: PairedPeer[];
+  messages: StoredMessage[];
+  mediaItems: StoredMediaItem[];
+  calls: StoredCall[];
+  settings: AppSettings;
+}> {
+  const db = await getDb();
+  const [peerRows, msgRows, mediaRows, callRows, settings] = await Promise.all([
+    db.getAllAsync<RawPeerRow>('SELECT * FROM paired_peers'),
+    db.getAllAsync<RawMessageRow>('SELECT * FROM messages ORDER BY created_at ASC'),
+    db.getAllAsync<{
+      id: string;
+      kind: MediaKind;
+      uri: string;
+      title: string;
+      mime_type: string;
+      size_bytes: number;
+      saved: number;
+      favourite: number;
+      source: StoredMediaItem['source'];
+      direction: MediaDirection;
+      encrypted: number;
+      is_moment: number;
+      expires_at: number | null;
+      is_shared_memory: number;
+      message_id: string | null;
+      created_at: number;
+    }>('SELECT * FROM media_items ORDER BY created_at ASC'),
+    db.getAllAsync<{
+      id: string;
+      peer_id: string;
+      peer_name: string;
+      kind: 'audio' | 'video';
+      direction: CallDirection;
+      status: CallStatus;
+      duration_sec: number;
+      created_at: number;
+    }>('SELECT * FROM calls ORDER BY created_at ASC'),
+    loadSettings(),
+  ]);
+
+  return {
+    peers: peerRows.map(mapPeer),
+    messages: msgRows.map(mapMsg),
+    mediaItems: mediaRows.map((r) => ({
+      id: r.id,
+      kind: r.kind,
+      uri: r.uri,
+      title: r.title,
+      mimeType: r.mime_type,
+      sizeBytes: r.size_bytes,
+      saved: r.saved === 1,
+      favourite: r.favourite === 1,
+      source: r.source,
+      direction: r.direction || 'local',
+      encrypted: r.encrypted === 1,
+      isMoment: r.is_moment === 1,
+      expiresAt: r.expires_at ?? null,
+      isSharedMemory: r.is_shared_memory === 1,
+      messageId: r.message_id ?? null,
+      createdAt: r.created_at,
+    })),
+    calls: callRows.map((r) => ({
+      id: r.id,
+      peerId: r.peer_id,
+      peerName: r.peer_name,
+      kind: r.kind,
+      direction: r.direction,
+      status: r.status,
+      durationSec: r.duration_sec,
+      createdAt: r.created_at,
+    })),
+    settings,
+  };
+}
+
+export async function wipeEntireDatabaseAndKeys(): Promise<void> {
+  try {
+    const db = await getDb();
+    await db.execAsync(`
+      DELETE FROM messages;
+      DELETE FROM media_items;
+      DELETE FROM calls;
+      DELETE FROM paired_peers;
+      DELETE FROM settings;
+      DELETE FROM outbox;
+      DELETE FROM tombstones;
+      DELETE FROM pending_edits;
+      DELETE FROM quarantine;
+      VACUUM;
+    `);
+    await db.closeAsync().catch(() => {});
+  } catch {
+    // Continue wiping keys even if DB was already closed/corrupt
+  }
+  dbPromise = null;
+  cachedProfile = null;
+  cachedSettings = null;
+  cachedRegSecret = null;
+  cachedDbKeyExists = null;
+  await SQLite.deleteDatabaseAsync('cove_encrypted.db').catch(() => {});
+  for (const key of Object.values(SECURE_KEYS)) {
+    await SecureStore.deleteItemAsync(key, SECURE_STORE_OPTIONS).catch(() => {});
+  }
 }
 
 export async function saveProfileField(

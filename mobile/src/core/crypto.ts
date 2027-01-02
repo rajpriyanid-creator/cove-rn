@@ -170,6 +170,102 @@ export function clearCryptoCaches(): void {
   pubPointCache.clear();
 }
 
+export async function exportIdentityKeyHex(): Promise<{ ecdhPrivHex: string; ecdsaPrivHex: string }> {
+  const id = await getOrCreateIdentityKeys();
+  return {
+    ecdhPrivHex: bytesToHex(id.ecdhPrivateBytes),
+    ecdsaPrivHex: bytesToHex(id.ecdsaPrivateBytes),
+  };
+}
+
+export async function restoreIdentityKeyHex(ecdhPrivHex: string, ecdsaPrivHex: string): Promise<void> {
+  if (!/^[0-9a-f]{64}$/i.test(ecdhPrivHex) || !/^[0-9a-f]{64}$/i.test(ecdsaPrivHex)) {
+    throw new Error('Invalid backup identity key format');
+  }
+  await Promise.all([
+    SecureStore.setItemAsync(KEYSTORE_KEYS.ecdhPriv, ecdhPrivHex, KEYSTORE_OPTIONS),
+    SecureStore.setItemAsync(KEYSTORE_KEYS.ecdsaPriv, ecdsaPrivHex, KEYSTORE_OPTIONS),
+  ]);
+  cachedIdentity = null;
+  clearCryptoCaches();
+  await getOrCreateIdentityKeys();
+}
+
+export async function wipeIdentityKeys(): Promise<void> {
+  cachedIdentity = null;
+  clearCryptoCaches();
+  await Promise.all([
+    SecureStore.deleteItemAsync(KEYSTORE_KEYS.ecdhPriv, KEYSTORE_OPTIONS).catch(() => {}),
+    SecureStore.deleteItemAsync(KEYSTORE_KEYS.ecdsaPriv, KEYSTORE_OPTIONS).catch(() => {}),
+  ]);
+}
+
+const BACKUP_MAGIC = new Uint8Array([0x43, 0x56, 0x42, 0x31]); // "CVB1"
+const BACKUP_PBKDF2_ITERS = 60_000;
+
+/**
+ * Encrypts a portable Cove backup payload with a user passphrase (never hardware-bound).
+ * Format: "CVB1" (4B) || salt (16B) || iters (4B BE) || iv (12B) || AES-256-GCM(ct+tag).
+ */
+export async function encryptPortableBackup(
+  plaintextBytes: Uint8Array,
+  passphrase: string,
+): Promise<Uint8Array> {
+  if (passphrase.length < 6) {
+    throw new Error('Use a backup passphrase of at least 6 characters.');
+  }
+  const [salt, iv] = await Promise.all([
+    Crypto.getRandomBytesAsync(16),
+    Crypto.getRandomBytesAsync(12),
+  ]);
+  const key = pbkdf2(sha256, textEncoder.encode(passphrase), salt, {
+    c: BACKUP_PBKDF2_ITERS,
+    dkLen: 32,
+  });
+  const ct = gcm(key, iv).encrypt(plaintextBytes);
+  const out = new Uint8Array(4 + 16 + 4 + 12 + ct.length);
+  out.set(BACKUP_MAGIC, 0);
+  out.set(salt, 4);
+  out[20] = (BACKUP_PBKDF2_ITERS >>> 24) & 0xff;
+  out[21] = (BACKUP_PBKDF2_ITERS >>> 16) & 0xff;
+  out[22] = (BACKUP_PBKDF2_ITERS >>> 8) & 0xff;
+  out[23] = BACKUP_PBKDF2_ITERS & 0xff;
+  out.set(iv, 24);
+  out.set(ct, 36);
+  return out;
+}
+
+export function decryptPortableBackup(
+  blob: Uint8Array,
+  passphrase: string,
+): Uint8Array {
+  if (blob.length < 36 + 16) {
+    throw new Error('Invalid backup file.');
+  }
+  for (let i = 0; i < 4; i++) {
+    if (blob[i] !== BACKUP_MAGIC[i]) {
+      throw new Error('Not a valid Cove encrypted backup (.covevault).');
+    }
+  }
+  const salt = blob.subarray(4, 20);
+  const iters =
+    ((blob[20] << 24) | (blob[21] << 16) | (blob[22] << 8) | blob[23]) >>> 0;
+  if (iters < 10_000 || iters > 500_000) {
+    throw new Error('Backup KDF parameters out of safe bounds.');
+  }
+  const iv = blob.subarray(24, 36);
+  const ct = blob.subarray(36);
+  const key = pbkdf2(sha256, textEncoder.encode(passphrase), salt, {
+    c: iters,
+    dkLen: 32,
+  });
+  try {
+    return gcm(key, iv).decrypt(ct);
+  } catch {
+    throw new Error('Wrong passphrase or corrupted backup file.');
+  }
+}
+
 // --- High-speed Base64 codec (zero regex copy, LUT decode, chunked encode) ---
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';

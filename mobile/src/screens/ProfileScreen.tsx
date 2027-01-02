@@ -26,6 +26,7 @@ import {
   CheckCircle2,
   Database,
   Fingerprint,
+  HardDrive,
   Lock,
   Palette,
   Server,
@@ -33,6 +34,11 @@ import {
   Trash2,
   User,
 } from 'lucide-react-native';
+import {
+  createEncryptedBackupToFolder,
+  deleteAllDataPermanently,
+  restoreFromEncryptedBackup,
+} from '../core/backup';
 import { generatePinSaltHex, hashPinWithSalt } from '../core/crypto';
 import { compressPhotoForSend, persistMediaToVault } from '../core/media';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
@@ -103,6 +109,16 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
   const [pinModalVisible, setPinModalVisible] = useState(false);
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
+
+  const [backupModalMode, setBackupModalMode] = useState<'save' | 'restore' | null>(null);
+  const [backupPass, setBackupPass] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [pickNewBackupFolder, setPickNewBackupFolder] = useState(false);
+
+  const [wipeModalVisible, setWipeModalVisible] = useState(false);
+  const [wipeConfirmText, setWipeConfirmText] = useState('');
+  const [wipeAlsoBackup, setWipeAlsoBackup] = useState(false);
+  const [wipeBusy, setWipeBusy] = useState(false);
 
   const load = useCallback(async () => {
     const [p, s, sec, primary] = await Promise.all([
@@ -257,6 +273,86 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     setConfirmPin('');
     onProfileChanged?.();
     Alert.alert('App Lock enabled', 'Cove will lock automatically and hide previews in the app switcher.');
+  };
+
+  const handleRunBackupAction = async () => {
+    const pass = backupPass.trim();
+    if (pass.length < 6) {
+      Alert.alert('Passphrase too short', 'Use at least 6 characters to encrypt your backup.');
+      return;
+    }
+    setBackupBusy(true);
+    try {
+      if (backupModalMode === 'save') {
+        const res = await createEncryptedBackupToFolder(pass, pickNewBackupFolder);
+        setBackupModalMode(null);
+        setBackupPass('');
+        Alert.alert(
+          'Encrypted backup saved',
+          `Saved ${res.messageCount} messages and ${res.mediaCount} Vault items (${(res.sizeBytes / 1024).toFixed(0)} KB). Survives uninstall & works on any phone with your passphrase.`,
+        );
+      } else if (backupModalMode === 'restore') {
+        const res = await restoreFromEncryptedBackup(pass);
+        setBackupModalMode(null);
+        setBackupPass('');
+        await ensureRelaySession().catch(() => {});
+        await load();
+        onProfileChanged?.();
+        Alert.alert(
+          'Restore complete',
+          `Restored ${res.peerCount} contact(s), ${res.messageCount} messages, and ${res.mediaCount} Vault items.`,
+        );
+      }
+    } catch (err) {
+      Alert.alert('Backup error', err instanceof Error ? err.message : 'Operation failed');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleConfirmWipeAll = async () => {
+    if (wipeConfirmText.trim().toUpperCase() !== 'DELETE') {
+      Alert.alert('Type DELETE', 'Type DELETE in all caps to permanently erase all data.');
+      return;
+    }
+    setWipeBusy(true);
+    try {
+      await deleteAllDataPermanently(wipeAlsoBackup);
+      setWipeModalVisible(false);
+      setWipeConfirmText('');
+      setWipeAlsoBackup(false);
+      await load();
+      onProfileChanged?.();
+      Alert.alert(
+        'All data deleted',
+        wipeAlsoBackup
+          ? 'Local data, keys, Vault media, and your saved backup file were permanently wiped.'
+          : 'Local data, keys, and Vault media were permanently wiped. Your external backup file (if any) was kept.',
+      );
+    } catch (err) {
+      Alert.alert('Wipe error', err instanceof Error ? err.message : 'Could not wipe all data');
+    } finally {
+      setWipeBusy(false);
+    }
+  };
+
+  const handleOpenNuclearWipe = () => {
+    Alert.alert(
+      'CAUTION: Delete all data?',
+      'This permanently deletes your identity keys, paired contact, ALL messages, ALL Vault photos/videos/voice notes, call history, and settings. This cannot be undone unless you have an encrypted backup.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Continue',
+          style: 'destructive',
+          onPress: () => {
+            setWipeConfirmText('');
+            setWipeAlsoBackup(false);
+            setWipeModalVisible(true);
+          },
+        },
+      ],
+    );
   };
 
   const handleCompactDb = async () => {
@@ -597,6 +693,47 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
 
         <View style={styles.card}>
           <View style={styles.cardHeader}>
+            <HardDrive size={16} color={colors.textPrimary} />
+            <Text style={styles.cardTitle}>PORTABLE ENCRYPTED BACKUP</Text>
+          </View>
+          <Text style={styles.toggleSub}>
+            Saves an AES-256-GCM (.covevault) file locked with your passphrase to a folder you choose. Survives app uninstall and works on any new phone — no other app can read it.
+          </Text>
+          <View style={styles.btnRow}>
+            <Pressable
+              onPress={() => {
+                setPickNewBackupFolder(false);
+                setBackupPass('');
+                setBackupModalMode('save');
+              }}
+              style={[styles.primaryBtn, styles.flexBtn]}
+            >
+              <Text style={styles.primaryBtnText}>SAVE BACKUP</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                setBackupPass('');
+                setBackupModalMode('restore');
+              }}
+              style={[styles.secondaryBtn, styles.flexBtn]}
+            >
+              <Text style={styles.secondaryBtnText}>RESTORE</Text>
+            </Pressable>
+          </View>
+          <Pressable
+            onPress={() => {
+              setPickNewBackupFolder(true);
+              setBackupPass('');
+              setBackupModalMode('save');
+            }}
+            style={styles.secondaryBtn}
+          >
+            <Text style={styles.secondaryBtnText}>CHANGE BACKUP FOLDER</Text>
+          </Pressable>
+        </View>
+
+        <View style={styles.card}>
+          <View style={styles.cardHeader}>
             <Trash2 size={16} color={colors.danger} />
             <Text style={[styles.cardTitle, { color: colors.danger }]}>DATA CONTROLS</Text>
           </View>
@@ -608,8 +745,84 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               <Text style={styles.dangerBtnText}>UNPAIR</Text>
             </Pressable>
           </View>
+          <Pressable onPress={handleOpenNuclearWipe} style={styles.dangerBtn}>
+            <Text style={styles.dangerBtnText}>DELETE ALL DATA PERMANENTLY</Text>
+          </Pressable>
         </View>
       </ScrollView>
+
+      <Modal visible={backupModalMode !== null} transparent animationType="fade" onRequestClose={() => setBackupModalMode(null)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>
+              {backupModalMode === 'save' ? 'Encrypt & Save Backup' : 'Restore Encrypted Backup'}
+            </Text>
+            <Text style={styles.toggleSub}>
+              {backupModalMode === 'save'
+                ? 'Choose a strong passphrase (6+ chars). Without it, even you cannot open the backup file.'
+                : 'Enter the passphrase used when creating your .covevault file, then pick it.'}
+            </Text>
+            <TextInput
+              value={backupPass}
+              onChangeText={setBackupPass}
+              placeholder="Backup passphrase"
+              placeholderTextColor={colors.textMuted}
+              secureTextEntry
+              autoCapitalize="none"
+              style={styles.input}
+            />
+            <View style={styles.btnRow}>
+              <Pressable onPress={() => setBackupModalMode(null)} style={[styles.secondaryBtn, styles.flexBtn]}>
+                <Text style={styles.secondaryBtnText}>CANCEL</Text>
+              </Pressable>
+              <Pressable onPress={handleRunBackupAction} disabled={backupBusy} style={[styles.primaryBtn, styles.flexBtn]}>
+                <Text style={styles.primaryBtnText}>
+                  {backupBusy ? 'WORKING...' : backupModalMode === 'save' ? 'SAVE' : 'PICK & RESTORE'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal visible={wipeModalVisible} transparent animationType="fade" onRequestClose={() => setWipeModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={[styles.modalTitle, { color: colors.danger }]}>Confirm Permanent Delete</Text>
+            <Text style={styles.toggleSub}>
+              Type DELETE below to erase all keys, chats, Vault files, calls, and settings from this device forever.
+            </Text>
+            <View style={styles.toggleRow}>
+              <View style={styles.toggleText}>
+                <Text style={styles.toggleTitle}>Also delete saved backup file</Text>
+                <Text style={styles.toggleSub}>Leave off to keep your .covevault file for restoring later.</Text>
+              </View>
+              <Switch
+                value={wipeAlsoBackup}
+                onValueChange={setWipeAlsoBackup}
+                trackColor={{ false: colors.border, true: colors.danger }}
+                thumbColor={colors.textPrimary}
+              />
+            </View>
+            <TextInput
+              value={wipeConfirmText}
+              onChangeText={setWipeConfirmText}
+              placeholder="Type DELETE"
+              placeholderTextColor={colors.textMuted}
+              autoCapitalize="characters"
+              style={styles.input}
+            />
+            <View style={styles.btnRow}>
+              <Pressable onPress={() => setWipeModalVisible(false)} style={[styles.secondaryBtn, styles.flexBtn]}>
+                <Text style={styles.secondaryBtnText}>CANCEL</Text>
+              </Pressable>
+              <Pressable onPress={handleConfirmWipeAll} disabled={wipeBusy} style={[styles.dangerBtn, styles.flexBtn]}>
+                <Text style={styles.dangerBtnText}>{wipeBusy ? 'DELETING...' : 'WIPE ALL'}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       <Modal visible={pinModalVisible} transparent animationType="fade" onRequestClose={() => setPinModalVisible(false)}>
         <View style={styles.modalBackdrop}>

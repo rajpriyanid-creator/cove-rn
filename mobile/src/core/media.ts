@@ -280,6 +280,47 @@ export async function resolveDecryptedMediaUri(
   return dest;
 }
 
+export async function wipeAllVaultStorage(): Promise<void> {
+  await wipeViewCache();
+  cachedVaultKey = null;
+  await SecureStore.deleteItemAsync(VAULT_KEY_NAME, KEYSTORE_OPTIONS).catch(() => {});
+  try {
+    const dir = vaultDir();
+    const info = await FileSystem.getInfoAsync(dir);
+    if (info.exists) {
+      await FileSystem.deleteAsync(dir, { idempotent: true });
+    }
+  } catch {
+    // Best-effort wipe
+  }
+}
+
+export async function readVaultFilePlainBase64(vaultUri: string): Promise<string> {
+  const rawB64 = await FileSystem.readAsStringAsync(vaultUri, {
+    encoding: FileSystem.EncodingType.Base64,
+  });
+  if (!isEncryptedVaultUri(vaultUri)) return rawB64;
+  const vaultKey = await getOrCreateVaultFileKey();
+  const plainBytes = decryptVaultBytes(base64ToBytes(rawB64), vaultKey);
+  return bytesToBase64(plainBytes);
+}
+
+export async function writeVaultFileFromPlainBase64(
+  id: string,
+  plainBase64: string,
+): Promise<{ uri: string; sizeBytes: number }> {
+  const dir = vaultDir();
+  await ensureDir(dir);
+  const plainBytes = base64ToBytes(plainBase64);
+  const vaultKey = await getOrCreateVaultFileKey();
+  const encBytes = await encryptVaultBytes(plainBytes, vaultKey);
+  const dest = `${dir}${id}.cove`;
+  await FileSystem.writeAsStringAsync(dest, bytesToBase64(encBytes), {
+    encoding: FileSystem.EncodingType.Base64,
+  });
+  return { uri: dest, sizeBytes: plainBytes.length };
+}
+
 export async function deleteVaultFile(uri: string): Promise<void> {
   let dir = '';
   try {
