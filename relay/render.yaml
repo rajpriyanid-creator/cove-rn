@@ -1,14 +1,44 @@
 services:
   - type: web
     name: cove-relay
-    runtime: node
-    rootDir: relay
+    runtime: docker
     plan: free
-    buildCommand: npm install --omit=dev
-    startCommand: npm start
     healthCheckPath: /api/health
     envVars:
+      # Durable Postgres (recommended: Neon free tier) — leave empty only for ephemeral dev
+      - key: DATABASE_URL
+        sync: false
+      # Durable S3/R2 object storage (Cloudflare R2) — prevents blob loss on restarts
+      - key: R2_ENDPOINT
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_REGION
+        value: auto
+      # Set to "true" once DATABASE_URL + R2_* are configured
+      - key: REQUIRE_DURABLE_STORAGE
+        value: "false"
+      # Optional shared invite secret to block open signups
+      - key: REGISTRATION_SECRET
+        sync: false
+      # Metered TURN relay (kept strictly on server — never baked into APK)
+      - key: TURN_URLS
+        value: turn:global.relay.metered.ca:80,turn:global.relay.metered.ca:80?transport=tcp,turn:global.relay.metered.ca:443,turns:global.relay.metered.ca:443?transport=tcp
       - key: TURN_USERNAME
         sync: false
       - key: TURN_CREDENTIAL
         sync: false
+      # Optional short-lived coturn HMAC mode (overrides static TURN_USERNAME/CREDENTIAL)
+      - key: TURN_URL
+        sync: false
+      - key: TURN_SECRET
+        sync: false
+      - key: TURN_TTL_SECONDS
+        value: "600"
+      # Set to "true" to require active pairing before issuing TURN credentials
+      - key: REQUIRE_PAIRING_FOR_TURN
+        value: "false"

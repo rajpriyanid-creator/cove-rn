@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Alert, AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
@@ -25,12 +25,17 @@ import {
   User,
 } from 'lucide-react-native';
 import { CallOverlayHost } from './src/components/CallOverlay';
+import { wipeViewCache } from './src/core/media';
 import { relayClient } from './src/core/relay';
 import {
+  decryptIncomingCallSignal,
   ensureRelaySession,
+  migratePlaintextVaultFiles,
   persistPairedPeer,
   processIncomingEnvelope,
   recoverFromAuthError,
+  resetSessionCryptoCaches,
+  sendEncryptedCallSignal,
   syncPendingEnvelopes,
 } from './src/core/session';
 import { clearPeers, getPrimaryPeer, loadProfile, loadSettings, PairedPeer } from './src/core/storage';
@@ -162,6 +167,17 @@ function CoveNavigator() {
   }, []);
 
   useEffect(() => {
+    webrtcCallManager.setSignalSender(sendEncryptedCallSignal);
+    wipeViewCache().catch(() => {});
+    migratePlaintextVaultFiles().then((changed) => {
+      if (changed) {
+        setVaultRefresh((n) => n + 1);
+        setChatRefresh((n) => n + 1);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
     (async () => {
       peerRef.current = await getPrimaryPeer().catch(() => null);
       try {
@@ -185,6 +201,12 @@ function CoveNavigator() {
         syncPendingEnvelopes().then((res) => {
           if (res.chatChanged) setChatRefresh((n) => n + 1);
           if (res.vaultChanged) setVaultRefresh((n) => n + 1);
+          if (res.keyChanged) {
+            Alert.alert(
+              'Security key changed',
+              'Your contact’s encryption key changed. Verify the safety code before trusting new messages.',
+            );
+          }
         });
       }
     });
@@ -195,6 +217,12 @@ function CoveNavigator() {
           syncPendingEnvelopes().then((res) => {
             if (res.chatChanged) setChatRefresh((n) => n + 1);
             if (res.vaultChanged) setVaultRefresh((n) => n + 1);
+            if (res.keyChanged) {
+              Alert.alert(
+                'Security key changed',
+                'Your contact’s encryption key changed. Verify the safety code before continuing.',
+              );
+            }
           });
         }
       },
@@ -202,16 +230,28 @@ function CoveNavigator() {
         recoverFromAuthError().catch(() => {});
       },
       onPeerPaired: async (remotePeer, conversationId) => {
-        const profile = await loadProfile();
-        const saved = await persistPairedPeer(profile, remotePeer, conversationId);
-        peerRef.current = saved;
-        setChatRefresh((n) => n + 1);
+        try {
+          const profile = await loadProfile();
+          const { peer: saved, keyChanged } = await persistPairedPeer(profile, remotePeer, conversationId);
+          peerRef.current = saved;
+          setChatRefresh((n) => n + 1);
+          if (keyChanged) {
+            Alert.alert(
+              'Security key changed',
+              'Your contact’s encryption key changed. Re-verify safety number before sending messages.',
+            );
+          }
+        } catch {
+          Alert.alert('Pairing error', 'Received invalid peer public keys.');
+        }
       },
       onPeerRevoked: async (deviceId) => {
         if (peerRef.current?.deviceId === deviceId) {
           peerRef.current = null;
+          resetSessionCryptoCaches();
           await clearPeers();
           setChatRefresh((n) => n + 1);
+          Alert.alert('Contact unpaired', 'Your paired contact disconnected this chat.');
         }
       },
       onEnvelope: async (envelope) => {
@@ -222,10 +262,10 @@ function CoveNavigator() {
         if (res.chatChanged) setChatRefresh((n) => n + 1);
         if (res.vaultChanged) setVaultRefresh((n) => n + 1);
       },
-      onCallSignal: (fromDeviceId, signal) => {
-        const cached = peerRef.current;
-        const name = cached && cached.deviceId === fromDeviceId ? cached.displayName : 'Contact';
-        webrtcCallManager.handleIncomingSignal(fromDeviceId, name, signal).catch(() => {});
+      onCallSignal: async (fromDeviceId, envelope) => {
+        const verified = await decryptIncomingCallSignal(fromDeviceId, envelope);
+        if (!verified) return;
+        webrtcCallManager.handleIncomingSignal(fromDeviceId, verified.peerName, verified.signal).catch(() => {});
       },
     });
 

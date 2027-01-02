@@ -27,6 +27,7 @@ import {
 } from 'lucide-react-native';
 import { MediaViewerModal } from '../components/MediaViewerModal';
 import { persistMediaToVault } from '../core/media';
+import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import {
   deleteMediaItem,
   generateId,
@@ -63,6 +64,12 @@ const FILTERS: { key: FilterChip; label: string }[] = [
   { key: 'favourite', label: 'FAVOURITES' },
   { key: 'imported', label: 'IMPORTED' },
 ];
+
+const VaultPhotoThumb = React.memo(function VaultPhotoThumb({ uri }: { uri: string }) {
+  const { uri: resolved } = useDecryptedMediaUri(uri, 'photo');
+  if (!resolved) return <View style={styles.thumb} />;
+  return <Image source={{ uri: resolved }} style={styles.thumb} resizeMode="cover" fadeDuration={0} />;
+});
 
 export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
   const insets = useSafeAreaInsets();
@@ -152,6 +159,7 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
           favourite: false,
           source: 'imported',
           direction: 'local',
+          encrypted: persisted.encrypted,
           createdAt: Date.now(),
         });
       }
@@ -190,6 +198,7 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
           favourite: false,
           source: 'imported',
           direction: 'local',
+          encrypted: persisted.encrypted,
           createdAt: Date.now(),
         });
       }
@@ -231,7 +240,7 @@ export function VaultScreen({ refreshToken = 0 }: { refreshToken?: number }) {
       <View style={styles.card}>
         <Pressable onPress={() => setSelected(item)} style={styles.thumbWrap}>
           {item.kind === 'photo' ? (
-            <Image source={{ uri: item.uri }} style={styles.thumb} resizeMode="cover" fadeDuration={0} />
+            <VaultPhotoThumb uri={item.uri} />
           ) : (
             <View style={styles.mediaIconFill}>
               {item.kind === 'video' ? (

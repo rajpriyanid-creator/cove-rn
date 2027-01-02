@@ -3,14 +3,30 @@ name: Build Cove React Native APK
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
+      - 'phase-*'
+    paths:
+      - 'mobile/**'
+      - 'relay/**'
+      - '.github/workflows/build-react-native-apk.yml'
+  pull_request:
     paths:
       - 'mobile/**'
       - 'relay/**'
       - '.github/workflows/build-react-native-apk.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: mobile
@@ -37,20 +53,23 @@ jobs:
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           SDKMANAGER=$(command -v sdkmanager || ls "$SDK_DIR"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n1)
-          echo "sdkmanager=$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          ls "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/ndk" 2>/dev/null || true
           [ -d "$SDK_DIR/platforms/android-35" ] || "$SDKMANAGER" "platforms;android-35"
           [ -d "$SDK_DIR/build-tools/35.0.0" ] || "$SDKMANAGER" "build-tools;35.0.0"
 
-      - name: Test zero-knowledge relay (persistence, blobs, pairing)
+      - name: Test zero-knowledge relay (Phase 1 security, PoP, E2EE signal, durability)
         working-directory: relay
         run: |
-          npm install --omit=dev
-          node --test test_relay.mjs
+          npm ci --omit=dev --ignore-scripts
+          npm test
 
       - name: Install mobile dependencies
-        run: npm install --legacy-peer-deps
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --legacy-peer-deps
+          fi
 
       - name: Type-check mobile app
         run: npm run typecheck
@@ -58,13 +77,36 @@ jobs:
       - name: Generate native Android project (SQLCipher, WebRTC, Video & ProGuard)
         run: npx expo prebuild --platform android --non-interactive --clean
 
-      - name: Build optimized arm64-v8a Release APK (unsigned debug key)
+      - name: Build optimized arm64-v8a Release APK
         working-directory: mobile/android
         env:
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=768m
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
-          ls -lh app/build/outputs/apk/release/app-release.apk
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "Signing release APK with private keystore secret via apksigner"
+            KEYSTORE="$(mktemp)"
+            trap 'rm -f "$KEYSTORE"' EXIT
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "${APK}.signed" "$APK"
+            mv "${APK}.signed" "$APK"
+            "$APKSIGNER" verify --print-certs "$APK"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set — APK uses default debug signing key (see Phase 1.11)."
+          fi
+          ls -lh "$APK"
 
       - name: Upload Cove Optimized Release APK
         uses: actions/upload-artifact@v4

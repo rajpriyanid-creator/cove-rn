@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  AppState,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -10,7 +11,9 @@ import {
   Text,
   TextInput,
   View,
+  ViewToken,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Audio } from 'expo-av';
 import * as Haptics from 'expo-haptics';
@@ -35,8 +38,10 @@ import { SwipeableMessageBubble } from '../components/SwipeableMessageBubble';
 import { persistMediaToVault } from '../core/media';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
 import {
+  acceptPeerKeyChange,
   ensureRelaySession,
   persistPairedPeer,
+  retryDownloadMessageMedia,
   sendEncryptedMessage,
   sendMessageDelete,
   sendMessageEdit,
@@ -47,15 +52,18 @@ import {
   deleteMessageById,
   generateId,
   getPrimaryPeer,
-  listMessages,
+  listMessagesPage,
+  listStarredMessages,
   loadProfile,
   loadSettings,
   LocalProfile,
+  markMessagesReadLocally,
   PairedPeer,
   saveMediaItem,
   saveMessage,
   StoredMessage,
   toggleMessageStar,
+  updateMessageStatus,
   updateMessageText,
 } from '../core/storage';
 import { webrtcCallManager } from '../core/webrtc';
@@ -81,6 +89,16 @@ export function ChatScreen({
   onMediaChanged,
 }: ChatScreenProps) {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+  const isFocusedRef = useRef(isFocused);
+  isFocusedRef.current = isFocused;
+  const appStateRef = useRef(AppState.currentState);
+  const showStarredRef = useRef(false);
+  const settingsRef = useRef<AppSettings>({
+    screenshotProtection: true,
+    readReceipts: true,
+    typingIndicator: true,
+  });
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingThrottleRef = useRef(0);
@@ -92,6 +110,7 @@ export function ChatScreen({
   const profileRef = useRef<LocalProfile | null>(null);
   const peerRef = useRef<PairedPeer | null>(null);
   const msgCountRef = useRef(0);
+  const sentReceiptsRef = useRef(new Set<string>());
 
   const [hydrated, setHydrated] = useState(false);
   const [profile, setProfile] = useState<LocalProfile | null>(null);
@@ -102,7 +121,12 @@ export function ChatScreen({
   });
   const [peer, setPeer] = useState<PairedPeer | null>(null);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
+  const [starredMessages, setStarredMessages] = useState<StoredMessage[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [showStarredOnly, setShowStarredOnly] = useState(false);
+  showStarredRef.current = showStarredOnly;
+  settingsRef.current = settings;
   const [draft, setDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<StoredMessage | null>(null);
   const [editingTarget, setEditingTarget] = useState<StoredMessage | null>(null);
@@ -123,6 +147,50 @@ export function ChatScreen({
   const [serverError, setServerError] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<'invite' | 'accept' | null>(null);
 
+  // 1.7 Strict read receipts: sent ONLY when Chat tab is focused, app is active, not in Starred view, AND message is actually visible on screen
+  const emitVisibleReceipts = useCallback(async (items: StoredMessage[]) => {
+    const pr = peerRef.current;
+    if (
+      !pr ||
+      !isFocusedRef.current ||
+      appStateRef.current !== 'active' ||
+      showStarredRef.current ||
+      !settingsRef.current.readReceipts
+    ) {
+      return;
+    }
+    const unread = items.filter(
+      (m) =>
+        m.direction === 'received' &&
+        !m.readReceiptSent &&
+        !sentReceiptsRef.current.has(m.id),
+    );
+    if (unread.length === 0) return;
+    const ids = unread.map((m) => m.id);
+    for (const id of ids) sentReceiptsRef.current.add(id);
+    await markMessagesReadLocally(ids).catch(() => {});
+    await sendReadReceipt(pr, ids).catch(() => {});
+  }, []);
+
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 40, minimumViewTime: 250 }).current;
+  const onViewableItemsChanged = useRef(
+    ({ viewableItems }: { viewableItems: ViewToken[] }) => {
+      const visibleMsgs = viewableItems
+        .map((v) => v.item as StoredMessage | undefined)
+        .filter((m): m is StoredMessage => Boolean(m));
+      if (visibleMsgs.length > 0) {
+        emitVisibleReceipts(visibleMsgs).catch(() => {});
+      }
+    },
+  ).current;
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next) => {
+      appStateRef.current = next;
+    });
+    return () => sub.remove();
+  }, []);
+
   const hydrate = useCallback(async () => {
     const [p, primaryPeer, s] = await Promise.all([
       loadProfile(),
@@ -140,29 +208,61 @@ export function ChatScreen({
     setPeer(primaryPeer);
     onPeerChanged?.(primaryPeer);
     if (primaryPeer) {
-      const list = await listMessages(primaryPeer.deviceId);
-      const grew = list.length > msgCountRef.current;
-      msgCountRef.current = list.length;
-      setMessages(list);
-      if (grew && !showStarredOnly) {
-        requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+      const page = await listMessagesPage(primaryPeer.deviceId, { limit: 80 });
+      const grew = page.items.length > msgCountRef.current;
+      msgCountRef.current = page.items.length;
+      setMessages(page.items);
+      setHasMoreMessages(page.hasMore);
+      if (showStarredRef.current) {
+        const starred = await listStarredMessages(primaryPeer.deviceId);
+        setStarredMessages(starred);
       }
-      if (s.readReceipts && relayClient.isRegistered) {
-        const unreadIds = list
-          .filter((m) => m.direction === 'received' && m.status !== 'read')
-          .map((m) => m.id);
-        if (unreadIds.length > 0) {
-          sendReadReceipt(primaryPeer, unreadIds).catch(() => {});
-        }
+      if (grew && !showStarredRef.current) {
+        requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
       }
     } else {
       msgCountRef.current = 0;
       setMessages([]);
+      setStarredMessages([]);
+      setHasMoreMessages(false);
       setPeerOnline(false);
       setPeerTyping(false);
     }
     setHydrated(true);
-  }, [onPeerChanged, showStarredOnly]);
+  }, [onPeerChanged]);
+
+  // 1.8 Load full-DB starred messages only when toggling Star view (never fires read receipts)
+  useEffect(() => {
+    const pr = peerRef.current;
+    if (!showStarredOnly || !pr) return;
+    listStarredMessages(pr.deviceId).then(setStarredMessages).catch(() => {});
+  }, [showStarredOnly]);
+
+  const handleLoadOlder = useCallback(async () => {
+    const pr = peerRef.current;
+    if (!pr || loadingOlder || !hasMoreMessages || messages.length === 0) return;
+    setLoadingOlder(true);
+    try {
+      const oldest = messages[0];
+      const page = await listMessagesPage(pr.deviceId, {
+        limit: 80,
+        beforeCreatedAt: oldest.createdAt,
+        beforeId: oldest.id,
+      });
+      if (page.items.length > 0) {
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const older = page.items.filter((m) => !seen.has(m.id));
+          const merged = [...older, ...prev];
+          msgCountRef.current = merged.length;
+          return merged;
+        });
+      }
+      setHasMoreMessages(page.hasMore);
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [loadingOlder, hasMoreMessages, messages]);
 
   useEffect(() => {
     hydrate();
@@ -252,9 +352,9 @@ export function ChatScreen({
   }, [pendingSnap, hydrated, onConsumePendingSnap]);
 
   const filteredMessages = useMemo(() => {
-    if (showStarredOnly) return messages.filter((m) => m.starred);
+    if (showStarredOnly) return starredMessages;
     return messages;
-  }, [messages, showStarredOnly]);
+  }, [messages, starredMessages, showStarredOnly]);
 
   const runInvite = useCallback(async () => {
     setIsPairingBusy(true);
@@ -284,7 +384,7 @@ export function ChatScreen({
       profileRef.current = p;
       setProfile(p);
       const res = await relayClient.acceptInvite(clean);
-      const saved = await persistPairedPeer(p, res.peer, res.conversationId);
+      const { peer: saved } = await persistPairedPeer(p, res.peer, res.conversationId);
       peerRef.current = saved;
       setPeer(saved);
       onPeerChanged?.(saved);
@@ -430,18 +530,76 @@ export function ChatScreen({
   const handleRetryMessage = useCallback(async (item: StoredMessage) => {
     const pr = peerRef.current;
     if (!pr) return;
+    setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status: 'pending' } : m)));
+    await updateMessageStatus(item.id, 'pending').catch(() => {});
     try {
+      const inferredKind =
+        item.mediaKind ??
+        (item.mediaId
+          ? item.text.toLowerCase().includes('video')
+            ? 'video'
+            : item.text.toLowerCase().includes('voice')
+              ? 'audio'
+              : 'photo'
+          : undefined);
       const status = await sendEncryptedMessage(
         pr,
         item,
         item.mediaId ? 'snap' : 'text',
-        item.mediaKind ?? undefined,
+        inferredKind,
       );
       setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status } : m)));
     } catch (err) {
+      await updateMessageStatus(item.id, 'failed').catch(() => {});
+      setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, status: 'failed' } : m)));
       Alert.alert('Retry failed', err instanceof Error ? err.message : 'Check server connection');
     }
   }, []);
+
+  const handleRetryDownload = useCallback(
+    async (item: StoredMessage) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === item.id ? { ...m, mediaState: 'pending' } : m)),
+      );
+      const res = await retryDownloadMessageMedia(item.id);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === item.id
+            ? { ...m, mediaState: res.state, mediaId: res.uri ?? m.mediaId }
+            : m,
+        ),
+      );
+      if (res.ok) onMediaChanged?.();
+    },
+    [onMediaChanged],
+  );
+
+  const handleAcceptKeyChange = useCallback(async () => {
+    const pr = peerRef.current;
+    if (!pr) return;
+    Alert.alert(
+      'Verify new encryption key',
+      'Only accept if your contact reinstalled Cove or switched devices. Messages before verification stay locked.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Accept new key',
+          onPress: async () => {
+            try {
+              const updated = await acceptPeerKeyChange(pr.deviceId);
+              if (updated) {
+                peerRef.current = updated;
+                setPeer(updated);
+                onPeerChanged?.(updated);
+              }
+            } catch (err) {
+              Alert.alert('Verification failed', err instanceof Error ? err.message : 'Try again');
+            }
+          },
+        },
+      ],
+    );
+  }, [onPeerChanged]);
 
   const handleReply = useCallback((item: StoredMessage) => {
     setEditingTarget(null);
@@ -469,6 +627,10 @@ export function ChatScreen({
     await Haptics.selectionAsync().catch(() => {});
     await toggleMessageStar(item.id, next);
     setMessages((prev) => prev.map((m) => (m.id === item.id ? { ...m, starred: next } : m)));
+    setStarredMessages((prev) => {
+      if (next) return [...prev.filter((m) => m.id !== item.id), { ...item, starred: true }].sort((a, b) => a.createdAt - b.createdAt);
+      return prev.filter((m) => m.id !== item.id);
+    });
   };
 
   const handleActionEdit = () => {
@@ -482,12 +644,17 @@ export function ChatScreen({
 
   const performDelete = async (item: StoredMessage, forEveryone: boolean) => {
     const pr = peerRef.current;
-    const res = await deleteMessageById(item.id, true);
+    const res = await deleteMessageById(item.id, true, {
+      peerId: pr?.deviceId ?? item.peerId,
+      senderId: item.senderId,
+    });
+    msgCountRef.current = Math.max(0, msgCountRef.current - 1);
     setMessages((prev) =>
       prev
         .filter((m) => m.id !== item.id)
         .map((m) => (m.replyToId === item.id ? { ...m, replyPreview: 'Deleted message' } : m)),
     );
+    setStarredMessages((prev) => prev.filter((m) => m.id !== item.id));
     if (replyTarget?.id === item.id) setReplyTarget(null);
     if (editingTarget?.id === item.id) {
       setEditingTarget(null);
@@ -620,6 +787,7 @@ export function ChatScreen({
         favourite: false,
         source: 'chat',
         direction: 'sent',
+        encrypted: stored.encrypted,
         createdAt: Date.now(),
       });
       onMediaChanged?.();
@@ -665,9 +833,10 @@ export function ChatScreen({
         onOpenActions={handleOpenActions}
         onOpenMedia={handleOpenMedia}
         onRetry={handleRetryMessage}
+        onRetryDownload={handleRetryDownload}
       />
     ),
-    [handleReply, handleOpenActions, handleOpenMedia, handleRetryMessage],
+    [handleReply, handleOpenActions, handleOpenMedia, handleRetryMessage, handleRetryDownload],
   );
 
   const statusColor = peer
@@ -806,6 +975,13 @@ export function ChatScreen({
         </View>
       ) : (
         <>
+          {peer.keyChanged && (
+            <Pressable onPress={handleAcceptKeyChange} style={styles.keyWarningBanner}>
+              <Text style={styles.keyWarningText}>
+                Encryption key changed. Tap to verify before sending new messages.
+              </Text>
+            </Pressable>
+          )}
           <FlatList
             ref={listRef}
             data={filteredMessages}
@@ -814,8 +990,24 @@ export function ChatScreen({
             initialNumToRender={20}
             maxToRenderPerBatch={14}
             windowSize={9}
+            removeClippedSubviews
+            viewabilityConfig={viewabilityConfig}
+            onViewableItemsChanged={onViewableItemsChanged}
             contentContainerStyle={
               filteredMessages.length === 0 ? styles.emptyChatWrap : styles.chatList
+            }
+            ListHeaderComponent={
+              !showStarredOnly && hasMoreMessages ? (
+                <Pressable
+                  onPress={handleLoadOlder}
+                  disabled={loadingOlder}
+                  style={styles.loadOlderBtn}
+                >
+                  <Text style={styles.loadOlderText}>
+                    {loadingOlder ? 'Loading...' : 'Load older messages'}
+                  </Text>
+                </Pressable>
+              ) : null
             }
             ListEmptyComponent={
               <View style={styles.emptyChatCard}>
@@ -1426,6 +1618,34 @@ const styles = StyleSheet.create({
   modalError: {
     fontSize: 12,
     color: colors.danger,
+  },
+  keyWarningBanner: {
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderBottomWidth: 1,
+    borderBottomColor: colors.warning,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+  },
+  keyWarningText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.warning,
+    textAlign: 'center',
+  },
+  loadOlderBtn: {
+    alignSelf: 'center',
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.xs + 2,
+    marginBottom: spacing.sm,
+    borderRadius: radius.full,
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  loadOlderText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textSecondary,
   },
   pressed: {
     opacity: 0.78,

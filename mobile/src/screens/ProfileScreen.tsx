@@ -22,7 +22,7 @@ import {
   User,
 } from 'lucide-react-native';
 import { normalizeServerUrl, relayClient, RelayConnectionState } from '../core/relay';
-import { ensureRelaySession } from '../core/session';
+import { ensureRelaySession, resetSessionCryptoCaches } from '../core/session';
 import {
   AppSettings,
   clearAllMessages,
@@ -173,6 +173,7 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
           if (peer) {
             await relayClient.revokePairing(peer.deviceId).catch(() => {});
           }
+          resetSessionCryptoCaches();
           await clearPeers();
           await load();
           onProfileChanged?.();

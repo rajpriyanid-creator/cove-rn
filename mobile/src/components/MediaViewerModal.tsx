@@ -1,8 +1,9 @@
 import React from 'react';
-import { Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { Bookmark, Heart, Trash2, X } from 'lucide-react-native';
+import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import { VoiceNoteBubble } from './VoiceNoteBubble';
 import { MediaKind } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
@@ -37,6 +38,10 @@ export function MediaViewerModal({
   onDelete?: () => void;
 }) {
   const insets = useSafeAreaInsets();
+  const { uri: resolvedUri, failed } = useDecryptedMediaUri(
+    media?.uri ?? null,
+    media?.kind ?? 'photo',
+  );
   if (!media) return null;
 
   return (
@@ -52,10 +57,14 @@ export function MediaViewerModal({
         </View>
 
         <View style={styles.stage}>
-          {media.kind === 'video' ? (
-            <VideoPlayerBox uri={media.uri} />
+          {failed ? (
+            <Text style={styles.audioLabel}>Unable to decrypt media</Text>
+          ) : !resolvedUri ? (
+            <ActivityIndicator size="large" color={colors.textPrimary} />
+          ) : media.kind === 'video' ? (
+            <VideoPlayerBox uri={resolvedUri} />
           ) : media.kind === 'photo' ? (
-            <Image source={{ uri: media.uri }} style={styles.media} resizeMode="contain" />
+            <Image source={{ uri: resolvedUri }} style={styles.media} resizeMode="contain" />
           ) : (
             <View style={styles.audioBox}>
               <Text style={styles.audioLabel}>Voice / Audio</Text>

@@ -1,11 +1,13 @@
 /**
- * Fast End-to-End Encryption engine for Cove React Native (Hermes).
+ * End-to-End Encryption engine for Cove React Native (Hermes).
  *
- * Optimizations in v1.4.0:
- * - Chunked Base64 encoder & 128-byte LUT decoder (10x-30x faster on photos/videos)
- * - Cached ECDH P-256 + HKDF-SHA256 conversation keys (zero recompute per message)
- * - Cached uncompressed peer public key points
- * - EditPayload & DeletePayload types for synced message edit/delete
+ * Phase 1 upgrades:
+ * - Envelope v2: ECDSA signature binds `v` and `expiresAt` (prevents relay TTL tampering)
+ * - Proof-of-Possession signing (`signRegistrationPoP`) for relay device registration
+ * - E2EE signed call signaling (`encryptAndSignSignal` / `decryptAndVerifySignal`)
+ * - Strict P-256 curve validation & fingerprint recomputation on peer key bundles
+ * - Vault at-rest file encryption (`CVF2` magic + 12B IV + AES-256-GCM)
+ * - Cache invalidation on unpair (`clearCryptoCaches`)
  */
 import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
@@ -36,6 +38,7 @@ export interface DeviceIdentityKeys {
 }
 
 export interface EncryptedEnvelope {
+  v?: 1 | 2;
   id: string;
   conversationId: string;
   senderDeviceId: string;
@@ -45,7 +48,7 @@ export interface EncryptedEnvelope {
   signature: string;
   sentAt: number;
   expiresAt: number;
-  kind: 'msg' | 'receipt' | 'edit' | 'delete' | 'reaction' | 'revoke';
+  kind: 'msg' | 'receipt' | 'edit' | 'delete' | 'reaction' | 'revoke' | 'signal';
 }
 
 export interface EncryptedMediaRef {
@@ -83,6 +86,10 @@ export interface DeletePayload {
   deletedAt: number;
 }
 
+export const SIGNAL_MAX_SKEW_MS = 60 * 1000;
+export const SIGNAL_TTL_MS = 45 * 1000;
+const VAULT_MAGIC = new Uint8Array([0x43, 0x56, 0x46, 0x32]); // "CVF2"
+
 const KEYSTORE_OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
 };
@@ -95,6 +102,11 @@ const KEYSTORE_KEYS = {
 let cachedIdentity: DeviceIdentityKeys | null = null;
 const sharedKeyCache = new Map<string, Uint8Array>();
 const pubPointCache = new Map<string, Uint8Array>();
+
+export function clearCryptoCaches(): void {
+  sharedKeyCache.clear();
+  pubPointCache.clear();
+}
 
 // --- High-speed Base64 codec (zero regex copy, LUT decode, chunked encode) ---
 
@@ -109,7 +121,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   const len = bytes.length;
   if (len === 0) return '';
   const parts: string[] = [];
-  const CHUNK_BYTES = 12288; // multiple of 3 for clean concatenation
+  const CHUNK_BYTES = 12288;
   for (let start = 0; start < len; start += CHUNK_BYTES) {
     const end = Math.min(len, start + CHUNK_BYTES);
     let out = '';
@@ -132,7 +144,6 @@ export function bytesToBase64(bytes: Uint8Array): string {
 export function base64ToBytes(input: string): Uint8Array {
   const len = input.length;
   if (len === 0) return new Uint8Array(0);
-  // Count valid chars only if whitespace exists
   let hasWs = false;
   for (let i = 0; i < len; i++) {
     const c = input.charCodeAt(i);
@@ -152,12 +163,20 @@ export function base64ToBytes(input: string): Uint8Array {
   const out = new Uint8Array((n * 3) / 4 - pad);
   let p = 0;
   for (let i = 0; i < n; i += 4) {
-    const a = B64_LUT[clean.charCodeAt(i) & 127];
-    const b = B64_LUT[clean.charCodeAt(i + 1) & 127];
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
     const cc = clean.charCodeAt(i + 2);
     const dd = clean.charCodeAt(i + 3);
-    const c = cc === 61 ? 0 : B64_LUT[cc & 127];
-    const d = dd === 61 ? 0 : B64_LUT[dd & 127];
+    if (c0 > 127 || c1 > 127 || cc > 127 || dd > 127) {
+      throw new Error('Invalid base64 character');
+    }
+    const a = B64_LUT[c0];
+    const b = B64_LUT[c1];
+    const c = cc === 61 ? 0 : B64_LUT[cc];
+    const d = dd === 61 ? 0 : B64_LUT[dd];
+    if (a === 255 || b === 255 || (cc !== 61 && c === 255) || (dd !== 61 && d === 255)) {
+      throw new Error('Invalid base64 character');
+    }
     const t = (a << 18) | (b << 12) | (c << 6) | d;
     out[p++] = (t >> 16) & 255;
     if (p < out.length) out[p++] = (t >> 8) & 255;
@@ -180,7 +199,7 @@ export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function hexToBytes(hex: string): Uint8Array {
+export function hexToBytes(hex: string): Uint8Array {
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
@@ -218,6 +237,9 @@ function publicKeyToJwk(privBytes: Uint8Array, ops: string[]): EcPublicJwk {
 }
 
 function jwkToUncompressedPublic(jwk: EcPublicJwk): Uint8Array {
+  if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
+    throw new Error('Invalid P-256 JWK');
+  }
   const cacheKey = `${jwk.x}.${jwk.y}`;
   const cached = pubPointCache.get(cacheKey);
   if (cached) return cached;
@@ -230,8 +252,24 @@ function jwkToUncompressedPublic(jwk: EcPublicJwk): Uint8Array {
   out[0] = 0x04;
   out.set(x, 1);
   out.set(y, 33);
+  // Verify point actually lies on the P-256 curve
+  p256.ProjectivePoint.fromHex(out).assertValidity();
   pubPointCache.set(cacheKey, out);
   return out;
+}
+
+export function validatePeerPublicKeys(bundle: PublicKeyBundle): { ok: true; fingerprint: string } | { ok: false; error: string } {
+  try {
+    jwkToUncompressedPublic(bundle.ecdhPublicJwk);
+    jwkToUncompressedPublic(bundle.ecdsaPublicJwk);
+    const computed = computePublicFingerprint(bundle.ecdhPublicJwk, bundle.ecdsaPublicJwk);
+    if (bundle.fingerprint && bundle.fingerprint !== computed) {
+      return { ok: false, error: 'Peer fingerprint mismatch' };
+    }
+    return { ok: true, fingerprint: computed };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Invalid peer keys' };
+  }
 }
 
 async function generateValidP256PrivateKey(): Promise<Uint8Array> {
@@ -242,14 +280,20 @@ async function generateValidP256PrivateKey(): Promise<Uint8Array> {
   throw new Error('Failed to generate valid P-256 key');
 }
 
+export function computeBundleHash(
+  ecdhPublicJwk: EcPublicJwk,
+  ecdsaPublicJwk: EcPublicJwk,
+): string {
+  return bytesToHex(
+    sha256(textEncoder.encode(`${canonicalJwk(ecdhPublicJwk)}|${canonicalJwk(ecdsaPublicJwk)}`)),
+  );
+}
+
 export function computePublicFingerprint(
   ecdhPublicJwk: EcPublicJwk,
   ecdsaPublicJwk: EcPublicJwk,
 ): string {
-  const digest = sha256(
-    textEncoder.encode(`${canonicalJwk(ecdhPublicJwk)}|${canonicalJwk(ecdsaPublicJwk)}`),
-  );
-  return formatNumericFingerprint(bytesToHex(digest));
+  return formatNumericFingerprint(computeBundleHash(ecdhPublicJwk, ecdsaPublicJwk));
 }
 
 export function computePairSafetyCode(aFingerprint: string, bFingerprint: string): string {
@@ -261,6 +305,28 @@ export function computePairSafetyCode(aFingerprint: string, bFingerprint: string
 export function deterministicConversationId(aDeviceId: string, bDeviceId: string): string {
   const sorted = [aDeviceId, bDeviceId].sort().join(':');
   return `conv_${bytesToHex(sha256(textEncoder.encode(sorted))).slice(0, 24)}`;
+}
+
+export async function signRegistrationPoP(params: {
+  nonce: string;
+  timestamp: number;
+  deviceId: string;
+  publicKeys: PublicKeyBundle;
+  ecdsaPrivateBytes: Uint8Array;
+}): Promise<string> {
+  const bundleHash = computeBundleHash(
+    params.publicKeys.ecdhPublicJwk,
+    params.publicKeys.ecdsaPublicJwk,
+  );
+  const msg = textEncoder.encode(
+    `cove-reg-v1|${params.nonce}|${params.timestamp}|${params.deviceId}|${bundleHash}`,
+  );
+  const extraEntropy = await Crypto.getRandomBytesAsync(32);
+  const sig = p256.sign(sha256(msg), params.ecdsaPrivateBytes, {
+    lowS: false,
+    extraEntropy,
+  });
+  return bytesToBase64(sig.toCompactRawBytes());
 }
 
 export async function getOrCreateIdentityKeys(): Promise<DeviceIdentityKeys> {
@@ -350,7 +416,61 @@ export function decryptMediaBytes(
   return gcm(key, iv).decrypt(ciphertextBytes);
 }
 
-function envelopeSignBytes(env: {
+/**
+ * Encrypts a Vault file at rest with the Keystore-held 32-byte key.
+ * Format: "CVF2" (4B) || IV (12B) || AES-256-GCM ciphertext+tag.
+ */
+export async function encryptVaultBytes(
+  plainBytes: Uint8Array,
+  vaultKey: Uint8Array,
+): Promise<Uint8Array> {
+  const iv = await Crypto.getRandomBytesAsync(12);
+  const ct = gcm(vaultKey, iv).encrypt(plainBytes);
+  const out = new Uint8Array(VAULT_MAGIC.length + iv.length + ct.length);
+  out.set(VAULT_MAGIC, 0);
+  out.set(iv, VAULT_MAGIC.length);
+  out.set(ct, VAULT_MAGIC.length + iv.length);
+  return out;
+}
+
+export function isEncryptedVaultBlob(bytes: Uint8Array): boolean {
+  if (bytes.length < VAULT_MAGIC.length + 12 + 16) return false;
+  for (let i = 0; i < VAULT_MAGIC.length; i++) {
+    if (bytes[i] !== VAULT_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+export function decryptVaultBytes(
+  blob: Uint8Array,
+  vaultKey: Uint8Array,
+): Uint8Array {
+  if (!isEncryptedVaultBlob(blob)) {
+    throw new Error('Invalid encrypted Vault file header');
+  }
+  const iv = blob.subarray(VAULT_MAGIC.length, VAULT_MAGIC.length + 12);
+  const ct = blob.subarray(VAULT_MAGIC.length + 12);
+  return gcm(vaultKey, iv).decrypt(ct);
+}
+
+function envelopeSignBytesV2(env: {
+  v: number;
+  id: string;
+  conversationId: string;
+  senderDeviceId: string;
+  recipientDeviceId: string;
+  ciphertext: string;
+  iv: string;
+  sentAt: number;
+  expiresAt: number;
+  kind: string;
+}): Uint8Array {
+  return textEncoder.encode(
+    `v${env.v}|${env.id}|${env.conversationId}|${env.senderDeviceId}|${env.recipientDeviceId}|${env.kind}|${env.sentAt}|${env.expiresAt}|${env.iv}|${env.ciphertext}`,
+  );
+}
+
+function envelopeSignBytesV1(env: {
   id: string;
   conversationId: string;
   senderDeviceId: string;
@@ -389,7 +509,8 @@ export async function encryptAndSignEnvelope<T>(params: {
   const ivB64 = bytesToBase64(iv);
 
   const msgHash = sha256(
-    envelopeSignBytes({
+    envelopeSignBytesV2({
+      v: 2,
       id: params.id,
       conversationId: params.conversationId,
       senderDeviceId: params.senderDeviceId,
@@ -397,6 +518,7 @@ export async function encryptAndSignEnvelope<T>(params: {
       ciphertext,
       iv: ivB64,
       sentAt,
+      expiresAt,
       kind: params.kind,
     }),
   );
@@ -406,6 +528,7 @@ export async function encryptAndSignEnvelope<T>(params: {
   });
 
   return {
+    v: 2,
     id: params.id,
     conversationId: params.conversationId,
     senderDeviceId: params.senderDeviceId,
@@ -423,20 +546,47 @@ export function decryptAndVerifyEnvelope<T>(params: {
   envelope: EncryptedEnvelope;
   sharedKey: Uint8Array;
   peerEcdsaPublicJwk: EcPublicJwk;
+  requireV2?: boolean;
+  enforceExpiry?: boolean;
 }): T {
-  const { envelope, sharedKey, peerEcdsaPublicJwk } = params;
+  const { envelope, sharedKey, peerEcdsaPublicJwk, requireV2, enforceExpiry = true } = params;
+  const ver = envelope.v ?? 1;
+  if (requireV2 && ver !== 2) {
+    throw new Error('Envelope version v2 required');
+  }
+  if (ver !== 1 && ver !== 2) {
+    throw new Error('Unsupported envelope version');
+  }
+  if (enforceExpiry && (!Number.isFinite(envelope.expiresAt) || envelope.expiresAt <= Date.now())) {
+    throw new Error('Envelope expired');
+  }
+
   const msgHash = sha256(
-    envelopeSignBytes({
-      id: envelope.id,
-      conversationId: envelope.conversationId,
-      senderDeviceId: envelope.senderDeviceId,
-      recipientDeviceId: envelope.recipientDeviceId,
-      ciphertext: envelope.ciphertext,
-      iv: envelope.iv,
-      sentAt: envelope.sentAt,
-      kind: envelope.kind,
-    }),
+    ver === 2
+      ? envelopeSignBytesV2({
+          v: 2,
+          id: envelope.id,
+          conversationId: envelope.conversationId,
+          senderDeviceId: envelope.senderDeviceId,
+          recipientDeviceId: envelope.recipientDeviceId,
+          ciphertext: envelope.ciphertext,
+          iv: envelope.iv,
+          sentAt: envelope.sentAt,
+          expiresAt: envelope.expiresAt,
+          kind: envelope.kind,
+        })
+      : envelopeSignBytesV1({
+          id: envelope.id,
+          conversationId: envelope.conversationId,
+          senderDeviceId: envelope.senderDeviceId,
+          recipientDeviceId: envelope.recipientDeviceId,
+          ciphertext: envelope.ciphertext,
+          iv: envelope.iv,
+          sentAt: envelope.sentAt,
+          kind: envelope.kind,
+        }),
   );
+
   const sigBytes = base64ToBytes(envelope.signature);
   const peerPub = jwkToUncompressedPublic(peerEcdsaPublicJwk);
   const valid = p256.verify(sigBytes, msgHash, peerPub, { lowS: false });
@@ -446,4 +596,66 @@ export function decryptAndVerifyEnvelope<T>(params: {
   const ct = base64ToBytes(envelope.ciphertext);
   const plaintext = gcm(sharedKey, iv).decrypt(ct);
   return JSON.parse(textDecoder.decode(plaintext)) as T;
+}
+
+export interface SignedSignalEnvelopePayload<S = unknown> {
+  callId: string;
+  signal: S;
+}
+
+/**
+ * 1.2 Encrypts & signs a WebRTC signaling payload (SDP/ICE/hangup) with pair keys.
+ * Binds callId, sender, recipient, sentAt, expiresAt (45s TTL).
+ */
+export async function encryptAndSignSignal<S extends { callId: string }>(params: {
+  id: string;
+  conversationId: string;
+  senderDeviceId: string;
+  recipientDeviceId: string;
+  signal: S;
+  sharedKey: Uint8Array;
+  myEcdsaPrivateBytes: Uint8Array;
+}): Promise<EncryptedEnvelope> {
+  return encryptAndSignEnvelope<SignedSignalEnvelopePayload<S>>({
+    id: params.id,
+    conversationId: params.conversationId,
+    senderDeviceId: params.senderDeviceId,
+    recipientDeviceId: params.recipientDeviceId,
+    kind: 'signal',
+    payload: { callId: params.signal.callId, signal: params.signal },
+    sharedKey: params.sharedKey,
+    myEcdsaPrivateBytes: params.myEcdsaPrivateBytes,
+    ttlMs: SIGNAL_TTL_MS,
+  });
+}
+
+export function decryptAndVerifySignal<S extends { callId: string }>(params: {
+  envelope: EncryptedEnvelope;
+  expectedSenderId: string;
+  expectedRecipientId: string;
+  expectedConversationId: string;
+  sharedKey: Uint8Array;
+  peerEcdsaPublicJwk: EcPublicJwk;
+  now?: number;
+}): S {
+  const { envelope, expectedSenderId, expectedRecipientId, expectedConversationId } = params;
+  const now = params.now ?? Date.now();
+  if (envelope.kind !== 'signal') throw new Error('Not a signal envelope');
+  if (envelope.senderDeviceId !== expectedSenderId) throw new Error('Signal sender mismatch');
+  if (envelope.recipientDeviceId !== expectedRecipientId) throw new Error('Signal recipient mismatch');
+  if (envelope.conversationId !== expectedConversationId) throw new Error('Signal conversation mismatch');
+  if (!Number.isFinite(envelope.sentAt) || Math.abs(now - envelope.sentAt) > SIGNAL_MAX_SKEW_MS) {
+    throw new Error('Stale signal rejected');
+  }
+  const inner = decryptAndVerifyEnvelope<SignedSignalEnvelopePayload<S>>({
+    envelope,
+    sharedKey: params.sharedKey,
+    peerEcdsaPublicJwk: params.peerEcdsaPublicJwk,
+    requireV2: true,
+    enforceExpiry: true,
+  });
+  if (!inner?.signal || typeof inner.callId !== 'string' || inner.signal.callId !== inner.callId) {
+    throw new Error('Malformed signal binding');
+  }
+  return inner.signal;
 }

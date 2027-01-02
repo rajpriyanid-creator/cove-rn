@@ -1,5 +1,6 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Animated,
   Image,
   Pressable,
@@ -10,6 +11,7 @@ import {
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import * as Haptics from 'expo-haptics';
 import { Check, CheckCheck, CornerUpLeft, ImageOff, Play, RotateCw, Star } from 'lucide-react-native';
+import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import { StoredMessage } from '../core/storage';
 import { colors, radius, spacing } from '../theme/colors';
 import { VoiceNoteBubble } from './VoiceNoteBubble';
@@ -32,6 +34,7 @@ interface SwipeableMessageBubbleProps {
   onOpenActions: (item: StoredMessage) => void;
   onOpenMedia: (item: StoredMessage) => void;
   onRetry: (item: StoredMessage) => void;
+  onRetryDownload?: (item: StoredMessage) => void;
 }
 
 export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble({
@@ -40,12 +43,22 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   onOpenActions,
   onOpenMedia,
   onRetry,
+  onRetryDownload,
 }: SwipeableMessageBubbleProps) {
   const isSent = item.direction === 'sent';
   const hasMedia = Boolean(item.mediaId);
   const isVideo = item.mediaKind === 'video';
   const isAudio = item.mediaKind === 'audio';
+  const hasFailedDownload =
+    !hasMedia && (item.mediaState === 'failed' || item.mediaState === 'expired' || item.mediaState === 'pending');
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [item.mediaId]);
+  const { uri: displayUri, failed: decryptFailed } = useDecryptedMediaUri(
+    hasMedia && !isVideo && !isAudio ? item.mediaId : null,
+    'photo',
+  );
 
   const tx = useRef(new Animated.Value(0)).current;
   const triggeredRef = useRef(false);
@@ -134,7 +147,7 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
             style={[
               styles.bubble,
               isSent ? styles.bubbleSent : styles.bubbleReceived,
-              hasMedia && styles.mediaBubble,
+              (hasMedia || hasFailedDownload) && styles.mediaBubble,
             ]}
           >
             {item.replyPreview && (
@@ -145,12 +158,36 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
               </View>
             )}
 
-            {hasMedia && item.mediaId ? (
+            {hasFailedDownload ? (
+              <Pressable
+                onPress={() => {
+                  if (item.mediaState === 'failed' && onRetryDownload) onRetryDownload(item);
+                }}
+                style={styles.missingBox}
+              >
+                {item.mediaState === 'pending' ? (
+                  <>
+                    <ActivityIndicator size="small" color={colors.textPrimary} />
+                    <Text style={styles.videoLabel}>Downloading...</Text>
+                  </>
+                ) : item.mediaState === 'expired' ? (
+                  <>
+                    <ImageOff size={20} color={colors.textSecondary} />
+                    <Text style={styles.videoLabel}>Media expired</Text>
+                  </>
+                ) : (
+                  <>
+                    <RotateCw size={20} color={colors.textPrimary} />
+                    <Text style={styles.videoLabel}>Tap to retry download</Text>
+                  </>
+                )}
+              </Pressable>
+            ) : hasMedia && item.mediaId ? (
               isAudio ? (
                 <VoiceNoteBubble uri={item.mediaId} label={item.text} />
               ) : (
                 <Pressable
-                  onPress={() => !imgFailed && onOpenMedia(item)}
+                  onPress={() => !imgFailed && !decryptFailed && onOpenMedia(item)}
                   onLongPress={() => {
                     Haptics.selectionAsync().catch(() => {});
                     onOpenActions(item);
@@ -165,14 +202,18 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
                       </View>
                       <Text style={styles.videoLabel}>Tap to play video</Text>
                     </View>
-                  ) : imgFailed ? (
+                  ) : imgFailed || decryptFailed ? (
                     <View style={styles.missingBox}>
                       <ImageOff size={22} color={colors.textSecondary} />
                       <Text style={styles.videoLabel}>Media removed</Text>
                     </View>
+                  ) : !displayUri ? (
+                    <View style={styles.missingBox}>
+                      <ActivityIndicator size="small" color={colors.textSecondary} />
+                    </View>
                   ) : (
                     <Image
-                      source={{ uri: item.mediaId }}
+                      source={{ uri: displayUri }}
                       style={styles.photoThumb}
                       resizeMode="cover"
                       fadeDuration={0}
@@ -191,9 +232,9 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
               )}
               {item.editedAt != null && <Text style={styles.editedTag}>edited</Text>}
               {isSent && (item.status === 'failed' || item.status === 'pending') && (
-                <Pressable onPress={() => onRetry(item)} style={styles.retryBtn}>
+                <Pressable onPress={() => onRetry(item)} hitSlop={10} style={styles.retryBtn}>
                   <RotateCw
-                    size={11}
+                    size={12}
                     color={item.status === 'failed' ? colors.danger : colors.textMuted}
                   />
                 </Pressable>

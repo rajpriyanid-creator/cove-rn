@@ -1,10 +1,9 @@
 /**
- * Production Zero-Knowledge Relay REST + WebSocket client for Cove Android.
- * Features:
- * - Guaranteed envelope ack tracking (envelope:sent / envelope:error)
- * - Auto-reauth hook on REST 401 and WS auth:error (handles Render restarts)
- * - Exponential reconnect backoff & stale-socket guards
- * - Encrypted binary media blob upload / download / delete
+ * Production Zero-Knowledge Relay REST + WebSocket client for Cove Android (Phase 1 hardened).
+ * - Challenge-nonce ECDSA PoP device registration (+ optional X-Registration-Secret)
+ * - E2EE signed call signaling envelopes (zero plaintext SDP/ICE)
+ * - Recipient-scoped envelope quarantine/reject (stops poison-pill loops)
+ * - Guaranteed ACK tracking with REST fallback
  */
 import * as FileSystem from 'expo-file-system';
 import type { EncryptedEnvelope, PublicKeyBundle } from './crypto';
@@ -17,6 +16,8 @@ export interface RelayHealth {
   ok: boolean;
   service?: string;
   serverTime?: number;
+  storage?: string;
+  blobStorage?: string;
 }
 
 export interface InviteResponse {
@@ -42,12 +43,30 @@ export interface IceServerEntry {
 export interface IceServerResponse {
   iceServers: IceServerEntry[];
   hasTurn: boolean;
+  ttlSeconds?: number | null;
+  expiresAt?: number | null;
+}
+
+export type RejectReason =
+  | 'BAD_SIGNATURE'
+  | 'DECRYPT_FAIL'
+  | 'SCHEMA_INVALID'
+  | 'EXPIRED'
+  | 'WRONG_RECIPIENT'
+  | 'UNKNOWN_SENDER'
+  | 'UNSUPPORTED_KIND';
+
+export interface IceCandidatePayload {
+  candidate: string;
+  sdpMid?: string | null;
+  sdpMLineIndex?: number | null;
+  usernameFragment?: string | null;
 }
 
 export type SignalPayload =
   | { type: 'call:offer'; callId: string; callType: 'audio' | 'video'; sdp: { type: string; sdp: string } }
   | { type: 'call:answer'; callId: string; sdp: { type: string; sdp: string } }
-  | { type: 'call:ice'; callId: string; candidate: Record<string, unknown> }
+  | { type: 'call:ice'; callId: string; candidate: IceCandidatePayload }
   | { type: 'call:ringing' | 'call:decline' | 'call:busy' | 'call:hangup' | 'call:reconnect'; callId: string };
 
 export interface RelayEventHandlers {
@@ -57,8 +76,8 @@ export interface RelayEventHandlers {
   onPeerPaired?: (peer: PeerResponse, conversationId: string) => void;
   onPeerRevoked?: (deviceId: string) => void;
   onTyping?: (fromDeviceId: string, isTyping: boolean) => void;
-  onPresence?: (deviceId: string, online: boolean) => void;
-  onCallSignal?: (fromDeviceId: string, signal: SignalPayload) => void;
+  onPresence?: (deviceId: string, online: boolean, lastSeenAt?: number | null) => void;
+  onCallSignal?: (fromDeviceId: string, envelope: EncryptedEnvelope) => void;
 }
 
 export function normalizeServerUrl(raw: string): string {
@@ -75,7 +94,6 @@ function toWsUrl(httpUrl: string): string {
   return `${httpUrl.replace(/^http:\/\//, 'ws://')}/ws`;
 }
 
-// Public STUN fallback (always paired with server TURN when configured on Render)
 const FALLBACK_ICE: IceServerResponse = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -86,7 +104,7 @@ const FALLBACK_ICE: IceServerResponse = {
 };
 
 interface PendingAck {
-  resolve: (v: { id: string; stored: boolean; deliveredLive: boolean }) => void;
+  resolve: (v: { id: string; stored: boolean; duplicate?: boolean; deliveredLive: boolean }) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -95,6 +113,7 @@ export class CoveRelayClient {
   private serverUrl = '';
   private authToken = '';
   private deviceId = '';
+  private registrationSecret = '';
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -106,8 +125,16 @@ export class CoveRelayClient {
   private listeners = new Set<RelayEventHandlers>();
   private pendingAcks = new Map<string, PendingAck>();
 
-  configure(config: { serverUrl: string; authToken: string; deviceId: string }): void {
+  configure(config: {
+    serverUrl: string;
+    authToken: string;
+    deviceId: string;
+    registrationSecret?: string;
+  }): void {
     const nextUrl = normalizeServerUrl(config.serverUrl);
+    if (config.registrationSecret !== undefined) {
+      this.registrationSecret = config.registrationSecret.trim();
+    }
     const changed =
       nextUrl !== this.serverUrl ||
       config.authToken !== this.authToken ||
@@ -163,9 +190,12 @@ export class CoveRelayClient {
     for (const l of this.listeners) l.onAuthError?.();
   }
 
-  private headers(): Record<string, string> {
+  private headers(includeRegSecret = false): Record<string, string> {
     const base: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.authToken) base.Authorization = `Bearer ${this.authToken}`;
+    if (includeRegSecret && this.registrationSecret) {
+      base['X-Registration-Secret'] = this.registrationSecret;
+    }
     return base;
   }
 
@@ -173,14 +203,20 @@ export class CoveRelayClient {
     if (!this.serverUrl) {
       throw new Error('Server URL not configured.');
     }
+    const isRegEndpoint =
+      path === '/api/devices/register' || path.startsWith('/api/auth/nonce');
     const response = await fetch(`${this.serverUrl}${path}`, {
       ...init,
       headers: {
-        ...this.headers(),
+        ...this.headers(isRegEndpoint),
         ...((init.headers as Record<string, string> | undefined) ?? {}),
       },
     });
-    if (response.status === 401 && path !== '/api/devices/register') {
+    if (
+      response.status === 401 &&
+      path !== '/api/devices/register' &&
+      !path.startsWith('/api/auth/nonce')
+    ) {
       this.emitAuthError();
     }
     if (!response.ok) {
@@ -194,9 +230,16 @@ export class CoveRelayClient {
     return this.request<RelayHealth>('/api/health', { method: 'GET' });
   }
 
+  async fetchAuthNonce(deviceId: string): Promise<{ nonce: string; serverTime: number; expiresAt: number }> {
+    return this.request(`/api/auth/nonce?deviceId=${encodeURIComponent(deviceId)}`, { method: 'GET' });
+  }
+
   async registerDevice(params: {
     deviceId: string;
     publicKeys: PublicKeyBundle;
+    nonce: string;
+    timestamp: number;
+    signature: string;
   }): Promise<{ deviceId: string; authToken: string; serverTime: number }> {
     const result = await this.request<{ deviceId: string; authToken: string; serverTime: number }>(
       '/api/devices/register',
@@ -261,22 +304,30 @@ export class CoveRelayClient {
   }
 
   async deleteMediaBlob(blobId: string): Promise<void> {
-    await this.request(`/api/media/${encodeURIComponent(blobId)}`, { method: 'DELETE' });
+    try {
+      await this.request(`/api/media/${encodeURIComponent(blobId)}`, { method: 'DELETE' });
+    } catch (err) {
+      // 404 means already deleted/expired
+      if (err instanceof Error && err.message.startsWith('HTTP 404:')) return;
+      throw err;
+    }
   }
 
   async sendEnvelope(
     envelope: EncryptedEnvelope,
-  ): Promise<{ id: string; stored: boolean; deliveredLive: boolean }> {
+  ): Promise<{ id: string; stored: boolean; duplicate?: boolean; deliveredLive: boolean }> {
     const activeWs = this.ws;
     if (activeWs && activeWs.readyState === WebSocket.OPEN) {
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pendingAcks.delete(envelope.id);
-          // Fallback to REST POST if WS ack timed out
-          this.request<{ id: string; stored: boolean; deliveredLive: boolean }>('/api/envelopes', {
-            method: 'POST',
-            body: JSON.stringify({ envelope }),
-          })
+          this.request<{ id: string; stored: boolean; duplicate?: boolean; deliveredLive: boolean }>(
+            '/api/envelopes',
+            {
+              method: 'POST',
+              body: JSON.stringify({ envelope }),
+            },
+          )
             .then(resolve)
             .catch(reject);
         }, 7000);
@@ -292,10 +343,13 @@ export class CoveRelayClient {
       });
     }
 
-    return this.request<{ id: string; stored: boolean; deliveredLive: boolean }>('/api/envelopes', {
-      method: 'POST',
-      body: JSON.stringify({ envelope }),
-    });
+    return this.request<{ id: string; stored: boolean; duplicate?: boolean; deliveredLive: boolean }>(
+      '/api/envelopes',
+      {
+        method: 'POST',
+        body: JSON.stringify({ envelope }),
+      },
+    );
   }
 
   async fetchPendingEnvelopes(): Promise<EncryptedEnvelope[]> {
@@ -308,12 +362,32 @@ export class CoveRelayClient {
   async ackEnvelopes(envelopeIds: string[]): Promise<void> {
     if (envelopeIds.length === 0) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'envelope:ack', envelopeIds }));
-      return;
+      try {
+        this.ws.send(JSON.stringify({ type: 'envelope:ack', envelopeIds }));
+        return;
+      } catch {
+        // Fallback to REST below
+      }
     }
     await this.request('/api/envelopes/ack', {
       method: 'POST',
       body: JSON.stringify({ envelopeIds }),
+    });
+  }
+
+  async rejectEnvelopes(items: { id: string; reason: RejectReason }[]): Promise<void> {
+    if (items.length === 0) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'envelope:reject', items }));
+        return;
+      } catch {
+        // Fallback to REST below
+      }
+    }
+    await this.request('/api/envelopes/reject', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
     });
   }
 
@@ -345,13 +419,14 @@ export class CoveRelayClient {
         if (this.ws !== ws) return;
         try {
           const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (!msg || typeof msg !== 'object') return;
           if (msg.type === 'auth:ok') {
             this.reconnectAttempt = 0;
             this.authBlocked = false;
             this.emitState('connected');
             const peerOnline = (msg.peerOnline as Record<string, boolean>) ?? {};
             for (const [devId, online] of Object.entries(peerOnline)) {
-              for (const l of this.listeners) l.onPresence?.(devId, Boolean(online));
+              for (const l of this.listeners) l.onPresence?.(devId, Boolean(online), null);
             }
             this.clearPing();
             this.pingTimer = setInterval(() => {
@@ -386,6 +461,7 @@ export class CoveRelayClient {
               p.resolve({
                 id: msg.id,
                 stored: Boolean(msg.stored),
+                duplicate: Boolean(msg.duplicate),
                 deliveredLive: Boolean(msg.deliveredLive),
               });
             }
@@ -407,10 +483,16 @@ export class CoveRelayClient {
           } else if (msg.type === 'typing' && typeof msg.fromDeviceId === 'string') {
             for (const l of this.listeners) l.onTyping?.(msg.fromDeviceId as string, Boolean(msg.isTyping));
           } else if (msg.type === 'presence' && typeof msg.deviceId === 'string') {
-            for (const l of this.listeners) l.onPresence?.(msg.deviceId as string, Boolean(msg.online));
-          } else if (msg.type === 'signal' && typeof msg.fromDeviceId === 'string' && msg.signal) {
             for (const l of this.listeners) {
-              l.onCallSignal?.(msg.fromDeviceId as string, msg.signal as SignalPayload);
+              l.onPresence?.(
+                msg.deviceId as string,
+                Boolean(msg.online),
+                typeof msg.lastSeenAt === 'number' ? msg.lastSeenAt : null,
+              );
+            }
+          } else if (msg.type === 'signal' && typeof msg.fromDeviceId === 'string' && msg.envelope) {
+            for (const l of this.listeners) {
+              l.onCallSignal?.(msg.fromDeviceId as string, msg.envelope as EncryptedEnvelope);
             }
           }
         } catch {
@@ -442,25 +524,27 @@ export class CoveRelayClient {
 
   sendTyping(recipientDeviceId: string, conversationId: string, isTyping: boolean): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({
-          type: 'typing',
-          toDeviceId: recipientDeviceId,
-          conversationId,
-          isTyping,
-        }),
-      );
+      try {
+        this.ws.send(
+          JSON.stringify({
+            type: 'typing',
+            toDeviceId: recipientDeviceId,
+            conversationId,
+            isTyping,
+          }),
+        );
+      } catch {}
     }
   }
 
-  sendCallSignal(recipientDeviceId: string, signal: SignalPayload): boolean {
+  sendCallSignalEnvelope(recipientDeviceId: string, envelope: EncryptedEnvelope): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         this.ws.send(
           JSON.stringify({
             type: 'signal',
             toDeviceId: recipientDeviceId,
-            signal,
+            envelope,
           }),
         );
         return true;

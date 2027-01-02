@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Audio, AVPlaybackStatus } from 'expo-av';
 import { Pause, Play } from 'lucide-react-native';
+import { resolveDecryptedMediaUri } from '../core/media';
 import { colors, radius, spacing } from '../theme/colors';
 
 function formatMs(ms: number): string {
@@ -12,8 +13,10 @@ function formatMs(ms: number): string {
 }
 
 // Single-active-player coordination across all voice bubbles
+let activePlayerId: string | null = null;
 let activeStopFn: (() => void) | null = null;
 let audioModeReady = false;
+let nextPlayerSeq = 0;
 
 export const VoiceNoteBubble = React.memo(function VoiceNoteBubble({
   uri,
@@ -24,20 +27,26 @@ export const VoiceNoteBubble = React.memo(function VoiceNoteBubble({
   label?: string;
   wide?: boolean;
 }) {
+  const playerIdRef = useRef<string>(`vp_${++nextPlayerSeq}`);
   const soundRef = useRef<Audio.Sound | null>(null);
   const [playing, setPlaying] = useState(false);
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
   const [busy, setBusy] = useState(false);
 
-  const stopLocally = () => {
+  const stopLocallyRef = useRef<() => void>(() => {});
+  stopLocallyRef.current = () => {
     setPlaying(false);
     soundRef.current?.pauseAsync().catch(() => {});
   };
 
   useEffect(() => {
+    const pid = playerIdRef.current;
     return () => {
-      if (activeStopFn === stopLocally) activeStopFn = null;
+      if (activePlayerId === pid) {
+        activePlayerId = null;
+        activeStopFn = null;
+      }
       const s = soundRef.current;
       soundRef.current = null;
       if (s) s.unloadAsync().catch(() => {});
@@ -52,7 +61,10 @@ export const VoiceNoteBubble = React.memo(function VoiceNoteBubble({
     if (status.didJustFinish) {
       setPlaying(false);
       setPositionMs(0);
-      if (activeStopFn === stopLocally) activeStopFn = null;
+      if (activePlayerId === playerIdRef.current) {
+        activePlayerId = null;
+        activeStopFn = null;
+      }
       soundRef.current?.setPositionAsync(0).catch(() => {});
     }
   };
@@ -72,13 +84,20 @@ export const VoiceNoteBubble = React.memo(function VoiceNoteBubble({
 
       if (playing) {
         await soundRef.current?.pauseAsync();
-        if (activeStopFn === stopLocally) activeStopFn = null;
+        if (activePlayerId === playerIdRef.current) {
+          activePlayerId = null;
+          activeStopFn = null;
+        }
       } else {
-        if (activeStopFn && activeStopFn !== stopLocally) activeStopFn();
-        activeStopFn = stopLocally;
+        if (activePlayerId && activePlayerId !== playerIdRef.current && activeStopFn) {
+          activeStopFn();
+        }
+        activePlayerId = playerIdRef.current;
+        activeStopFn = () => stopLocallyRef.current();
         if (!soundRef.current) {
+          const playableUri = await resolveDecryptedMediaUri(uri, 'audio', 'audio/m4a');
           const { sound } = await Audio.Sound.createAsync(
-            { uri },
+            { uri: playableUri },
             { shouldPlay: true },
             onStatus,
           );
@@ -88,6 +107,13 @@ export const VoiceNoteBubble = React.memo(function VoiceNoteBubble({
         }
       }
     } catch {
+      const dead = soundRef.current;
+      soundRef.current = null;
+      if (dead) dead.unloadAsync().catch(() => {});
+      if (activePlayerId === playerIdRef.current) {
+        activePlayerId = null;
+        activeStopFn = null;
+      }
       setPlaying(false);
     } finally {
       setBusy(false);

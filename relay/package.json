@@ -4,10 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test_relay.mjs test_crypto_edge_cases.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",
+    "pg": "^8.13.1",
     "ws": "^8.18.0"
   }
 }

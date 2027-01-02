@@ -1,13 +1,9 @@
 /**
- * Production 1:1 WebRTC Call Manager for Cove Android (react-native-webrtc).
- * Fixes applied from SDK 52 + Android 12-15 audit:
- * - Explicit runtime PermissionsAndroid.requestMultiple before getUserMedia
- * - Both oniceconnectionstatechange + onconnectionstatechange
- * - Monotonic call generation token to prevent hangup/offer races
- * - Grace timer on transient 'disconnected' (mobile Wi-Fi <-> 4G handoff)
- * - 45s unanswered ring timeout + call:ringing handling
- * - Unified Plan createOffer() (no deprecated constraints)
- * - Visible error state before returning to idle
+ * Production 1:1 WebRTC Call Manager for Cove Android (Phase 1.2 E2EE signaling).
+ * - All SDP / ICE / hangup signals travel strictly via encrypted+signed envelopes
+ * - Enforces paired peer binding on offers and peerId match on all follow-up signals
+ * - Checks direction === 'outgoing' on call:answer
+ * - Never sends call:busy to unpaired callers
  */
 import { PermissionsAndroid, Platform } from 'react-native';
 import {
@@ -18,7 +14,7 @@ import {
   RTCPeerConnection,
   RTCSessionDescription,
 } from 'react-native-webrtc';
-import { relayClient, SignalPayload } from './relay';
+import { IceCandidatePayload, relayClient, SignalPayload } from './relay';
 import { DEFAULT_TURN_URLS, generateId, loadTurnCredentials, saveCall } from './storage';
 
 export type ActiveCallPhase = 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
@@ -58,6 +54,7 @@ const IDLE_SNAPSHOT: ActiveCallSnapshot = {
 };
 
 type CallListener = (snapshot: ActiveCallSnapshot) => void;
+type SignalSender = (peerId: string, signal: SignalPayload) => Promise<boolean>;
 
 async function requestCallPermissions(kind: 'audio' | 'video'): Promise<boolean> {
   if (Platform.OS !== 'android') return true;
@@ -81,7 +78,7 @@ class CoveWebRtcManager {
   private localStream: MediaStream | null = null;
   private remoteStream: MediaStream | null = null;
   private pendingOffer: { type: string; sdp: string } | null = null;
-  private pendingCandidates: Record<string, unknown>[] = [];
+  private pendingCandidates: IceCandidatePayload[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private ringTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -91,6 +88,21 @@ class CoveWebRtcManager {
   private callStartedAt = 0;
   private generation = 0;
   private streamRev = 0;
+  private signalSender: SignalSender | null = null;
+
+  /** Registers the E2EE encrypted+signed signal sender from session.ts. */
+  setSignalSender(sender: SignalSender): void {
+    this.signalSender = sender;
+  }
+
+  private async sendSignal(peerId: string, signal: SignalPayload): Promise<boolean> {
+    if (!this.signalSender) return false;
+    try {
+      return await this.signalSender(peerId, signal);
+    } catch {
+      return false;
+    }
+  }
 
   subscribe(listener: CallListener): () => void {
     this.listeners.add(listener);
@@ -151,15 +163,12 @@ class CoveWebRtcManager {
     (pc as unknown as { onicecandidate: (e: { candidate: RTCIceCandidate | null }) => void }).onicecandidate = (e) => {
       const cand = e.candidate;
       if (!cand || !cand.candidate) return;
-      const payload =
-        typeof cand.toJSON === 'function'
-          ? (cand.toJSON() as Record<string, unknown>)
-          : {
-              candidate: cand.candidate,
-              sdpMid: cand.sdpMid,
-              sdpMLineIndex: cand.sdpMLineIndex,
-            };
-      relayClient.sendCallSignal(peerId, {
+      const payload: IceCandidatePayload = {
+        candidate: cand.candidate,
+        sdpMid: cand.sdpMid ?? null,
+        sdpMLineIndex: cand.sdpMLineIndex ?? null,
+      };
+      this.sendSignal(peerId, {
         type: 'call:ice',
         callId,
         candidate: payload,
@@ -207,6 +216,7 @@ class CoveWebRtcManager {
           source === 'ice' && !hasTurn
             ? 'Direct connection blocked by carrier NAT'
             : 'Call connection failed';
+        this.sendSignal(peerId, { type: 'call:hangup', callId });
         this.finishCall(this.snapshot.durationSec > 0 ? 'completed' : 'missed', msg);
       }
     };
@@ -277,7 +287,7 @@ class CoveWebRtcManager {
 
     this.ringTimeout = setTimeout(() => {
       if (!this.isStale(gen, callId) && this.snapshot.phase !== 'connected') {
-        relayClient.sendCallSignal(params.peerId, { type: 'call:hangup', callId });
+        this.sendSignal(params.peerId, { type: 'call:hangup', callId });
         this.finishCall('missed', 'No answer');
       }
     }, 45000);
@@ -291,14 +301,14 @@ class CoveWebRtcManager {
       if (this.isStale(gen, callId)) return;
       await pc.setLocalDescription(offer);
 
-      const sent = relayClient.sendCallSignal(params.peerId, {
+      const sent = await this.sendSignal(params.peerId, {
         type: 'call:offer',
         callId,
         callType: params.kind,
         sdp: { type: offer.type ?? 'offer', sdp: offer.sdp ?? '' },
       });
       if (!sent) {
-        throw new Error('Could not reach server to place call');
+        throw new Error('Could not reach server to place encrypted call');
       }
       this.emit({ statusNote: null });
     } catch (err) {
@@ -307,10 +317,15 @@ class CoveWebRtcManager {
     }
   }
 
+  /**
+   * Handles ONLY already-decrypted & ECDSA-verified signals bound to the paired peer.
+   */
   async handleIncomingSignal(fromDeviceId: string, peerName: string, signal: SignalPayload): Promise<void> {
     if (signal.type === 'call:offer') {
       if (this.snapshot.phase !== 'idle') {
-        relayClient.sendCallSignal(fromDeviceId, { type: 'call:busy', callId: signal.callId });
+        if (this.snapshot.peerId === fromDeviceId) {
+          this.sendSignal(fromDeviceId, { type: 'call:busy', callId: signal.callId });
+        }
         return;
       }
       const incomingGen = ++this.generation;
@@ -336,35 +351,42 @@ class CoveWebRtcManager {
           this.finishCall('missed', 'Missed call');
         }
       }, 45000);
-      relayClient.sendCallSignal(fromDeviceId, { type: 'call:ringing', callId: signal.callId });
+      this.sendSignal(fromDeviceId, { type: 'call:ringing', callId: signal.callId });
       return;
     }
 
-    if (signal.callId !== this.snapshot.callId) return;
+    // Strict peerId + callId binding on all non-offer signals
+    if (signal.callId !== this.snapshot.callId || fromDeviceId !== this.snapshot.peerId) return;
 
     if (signal.type === 'call:ringing' && this.snapshot.direction === 'outgoing') {
       this.emit({ phase: 'ringing', statusNote: 'Ringing...' });
       return;
     }
 
-    if (signal.type === 'call:answer' && this.pc) {
+    if (
+      signal.type === 'call:answer' &&
+      this.pc &&
+      this.snapshot.direction === 'outgoing' &&
+      (this.snapshot.phase === 'calling' || this.snapshot.phase === 'ringing')
+    ) {
       try {
         await this.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
         await this.flushCandidates();
         this.emit({ phase: 'connecting', statusNote: 'Connecting media...' });
       } catch {
+        this.sendSignal(fromDeviceId, { type: 'call:hangup', callId: signal.callId });
         await this.finishCall('missed', 'Failed to negotiate media');
       }
       return;
     }
 
     if (signal.type === 'call:ice') {
-      const cand = signal.candidate as { candidate?: string };
-      if (!cand?.candidate) return;
+      const cand = signal.candidate;
+      if (!cand || typeof cand.candidate !== 'string' || !cand.candidate) return;
       if (this.pc && this.pc.remoteDescription) {
-        await this.pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(() => {});
-      } else {
-        this.pendingCandidates.push(signal.candidate);
+        await this.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      } else if (this.pendingCandidates.length < 128) {
+        this.pendingCandidates.push(cand);
       }
       return;
     }
@@ -400,16 +422,17 @@ class CoveWebRtcManager {
       if (this.isStale(gen, callId)) return;
       await pc.setLocalDescription(answer);
 
-      const sent = relayClient.sendCallSignal(peerId, {
+      const sent = await this.sendSignal(peerId, {
         type: 'call:answer',
         callId,
         sdp: { type: answer.type ?? 'answer', sdp: answer.sdp ?? '' },
       });
       if (!sent) {
-        throw new Error('Could not reach server to answer call');
+        throw new Error('Could not reach server to answer encrypted call');
       }
     } catch (err) {
       if (gen !== this.generation) return;
+      this.sendSignal(peerId, { type: 'call:hangup', callId });
       await this.finishCall('missed', err instanceof Error ? err.message : 'Unable to answer call');
     }
   }
@@ -417,7 +440,7 @@ class CoveWebRtcManager {
   async declineOrHangup(): Promise<void> {
     const { peerId, callId, phase, durationSec, direction } = this.snapshot;
     if (peerId && callId && phase !== 'ended') {
-      relayClient.sendCallSignal(peerId, {
+      this.sendSignal(peerId, {
         type: phase === 'ringing' && direction === 'incoming' ? 'call:decline' : 'call:hangup',
         callId,
       });

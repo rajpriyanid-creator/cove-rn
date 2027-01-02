@@ -184,6 +184,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       favourite: false,
       source: 'snap',
       direction,
+      encrypted: stored.encrypted,
       createdAt: Date.now(),
     });
     return { uri: stored.uri, kind: captured.kind };
@@ -199,6 +200,8 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       setCaptured(null);
       onSavedToVault?.();
       Alert.alert('Saved', 'Added to your Vault.');
+    } catch (err) {
+      Alert.alert('Save failed', err instanceof Error ? err.message : 'Could not save capture.');
     } finally {
       busyRef.current = false;
     }
@@ -212,6 +215,8 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       if (!res) return;
       setCaptured(null);
       onSendToChat?.(res.uri, res.kind);
+    } catch (err) {
+      Alert.alert('Send failed', err instanceof Error ? err.message : 'Could not prepare capture.');
     } finally {
       busyRef.current = false;
     }
