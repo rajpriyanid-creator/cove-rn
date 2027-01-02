@@ -26,6 +26,7 @@ import * as Haptics from 'expo-haptics';
 import {
   ArrowUp,
   Bookmark,
+  Camera,
   Check,
   Clock,
   FolderPlus,
@@ -41,13 +42,15 @@ import {
 import { coveAlert } from '../components/CoveDialog';
 import { MediaViewerModal, ViewerMediaPayload } from '../components/MediaViewerModal';
 import { compressPhotoForSend, persistMediaToVault } from '../core/media';
-import { sendSharedMemoryToggle } from '../core/session';
+import { sendOpenedReceipt, sendSharedMemoryToggle } from '../core/session';
 import {
   deleteMediaItem,
   generateId,
   getMessageByMediaUri,
   getPrimaryPeer,
   listMediaItems,
+  loadSettings,
+  markMessageOpened,
   saveMediaItem,
   setMediaSharedMemory,
   StoredMediaItem,
@@ -128,7 +131,7 @@ export function VaultScreen({
   const [query, setQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<FilterChip>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [activeViewerId, setActiveViewerId] = useState<string | null>(null);
   const [showUpArrow, setShowUpArrow] = useState(false);
 
   const selecting = selectedIds.size > 0;
@@ -143,7 +146,7 @@ export function VaultScreen({
   }, [loadVault, refreshToken]);
 
   const memories = useMemo(
-    () => items.filter((i) => i.isSharedMemory && !i.isMoment && i.kind === 'photo'),
+    () => items.filter((i) => i.isSharedMemory && !i.isMoment && i.kind === 'photo' && Boolean(i.openedAt)),
     [items],
   );
 
@@ -194,9 +197,12 @@ export function VaultScreen({
     return rows;
   }, [filtered]);
 
-  const viewerItems = useMemo<ViewerMediaPayload[]>(
-    () =>
-      filtered.map((item) => ({
+  // Viewer swipe includes ONLY opened items, plus the one just tapped (zero leaks)
+  const viewerItems = useMemo<ViewerMediaPayload[]>(() => {
+    if (!activeViewerId) return [];
+    return filtered
+      .filter((item) => item.kind === 'audio' || Boolean(item.openedAt) || item.id === activeViewerId)
+      .map((item) => ({
         id: item.id,
         uri: item.uri,
         kind: item.kind,
@@ -206,9 +212,36 @@ export function VaultScreen({
         isMoment: item.isMoment,
         isSharedMemory: item.isSharedMemory,
         messageId: item.messageId,
-      })),
-    [filtered],
+      }));
+  }, [filtered, activeViewerId]);
+
+  const activeViewerMedia = useMemo(
+    () => viewerItems.find((v) => v.id === activeViewerId) ?? null,
+    [viewerItems, activeViewerId],
   );
+
+  const activeViewerIndex = useMemo(
+    () => Math.max(0, viewerItems.findIndex((v) => v.id === activeViewerId)),
+    [viewerItems, activeViewerId],
+  );
+
+  const handleCloseViewer = useCallback(async () => {
+    const id = activeViewerId;
+    setActiveViewerId(null);
+    if (!id) return;
+    const item = items.find((x) => x.id === id);
+    if (item && item.kind !== 'audio' && !item.openedAt) {
+      const openedAt = Date.now();
+      setItems((prev) => prev.map((x) => (x.id === id ? { ...x, openedAt } : x)));
+      await markMessageOpened(item.messageId, item.uri, openedAt).catch(() => {});
+      if (item.direction === 'received') {
+        const [peer, s] = await Promise.all([getPrimaryPeer(), loadSettings()]);
+        if (peer && s.readReceipts && item.messageId) {
+          sendOpenedReceipt(peer, [item.messageId]).catch(() => {});
+        }
+      }
+    }
+  }, [activeViewerId, items]);
 
   const toggleSelect = (id: string) => {
     Haptics.selectionAsync().catch(() => {});
@@ -280,6 +313,7 @@ export function VaultScreen({
           source: 'imported',
           direction: 'local',
           encrypted: persisted.encrypted,
+          openedAt: Date.now(),
           createdAt: Date.now(),
         });
       }
@@ -319,6 +353,7 @@ export function VaultScreen({
           source: 'imported',
           direction: 'local',
           encrypted: persisted.encrypted,
+          openedAt: Date.now(),
           createdAt: Date.now(),
         });
       }
@@ -362,7 +397,7 @@ export function VaultScreen({
   }, [items]);
 
   const handleShowInChat = useCallback(async (payload: ViewerMediaPayload) => {
-    setViewerIndex(null);
+    setActiveViewerId(null);
     let msgId = payload.messageId ?? null;
     if (!msgId) {
       const m = await getMessageByMediaUri(payload.uri);
@@ -380,7 +415,7 @@ export function VaultScreen({
       coveAlert('Audio', 'Send voice notes directly from the Chat screen.');
       return;
     }
-    setViewerIndex(null);
+    setActiveViewerId(null);
     onSendToChat?.(payload.uri, payload.kind);
   }, [onSendToChat]);
 
@@ -393,7 +428,7 @@ export function VaultScreen({
         style: 'destructive',
         onPress: async () => {
           await deleteMediaItem(payload.id!);
-          setViewerIndex(null);
+          setActiveViewerId(null);
           await loadVault();
         },
       },
@@ -402,20 +437,31 @@ export function VaultScreen({
 
   const renderCard = (item: StoredMediaItem) => {
     const isSelected = selectedIds.has(item.id);
-    const idx = filtered.findIndex((f) => f.id === item.id);
+    const isUnopened = item.kind !== 'audio' && !item.openedAt;
     return (
       <Pressable
         key={item.id}
         onPress={() => {
           if (selecting) toggleSelect(item.id);
-          else if (idx >= 0) setViewerIndex(idx);
+          else setActiveViewerId(item.id);
         }}
         onLongPress={() => toggleSelect(item.id)}
         delayLongPress={240}
         style={[styles.card, isSelected && styles.cardSelected]}
       >
         <View style={styles.thumbWrap}>
-          {item.kind === 'photo' ? (
+          {isUnopened ? (
+            <View style={styles.mediaIconFill}>
+              <View style={styles.playOverlay}>
+                {item.kind === 'video' ? (
+                  <Play size={18} color={colors.accentText} fill={colors.accentText} />
+                ) : (
+                  <Camera size={18} color={colors.accentText} />
+                )}
+              </View>
+              <Text style={styles.audioTag}>TAP TO VIEW</Text>
+            </View>
+          ) : item.kind === 'photo' ? (
             <VaultPhotoThumb uri={item.uri} />
           ) : item.kind === 'video' ? (
             <VaultVideoThumb uri={item.uri} />
@@ -451,7 +497,7 @@ export function VaultScreen({
           )}
         </View>
         <Text style={styles.cardTitle} numberOfLines={1}>
-          {item.title}
+          {isUnopened ? (item.kind === 'video' ? 'Video · Tap to view' : 'Photo · Tap to view') : item.title}
         </Text>
       </Pressable>
     );
@@ -562,8 +608,7 @@ export function VaultScreen({
                   <Pressable
                     key={m.id}
                     onPress={() => {
-                      const idx = filtered.findIndex((f) => f.id === m.id);
-                      if (idx >= 0) setViewerIndex(idx);
+                      setActiveViewerId(m.id);
                     }}
                     style={styles.memThumbWrap}
                   >
@@ -605,10 +650,10 @@ export function VaultScreen({
       )}
 
       <MediaViewerModal
-        media={viewerIndex !== null ? viewerItems[viewerIndex] ?? null : null}
+        media={activeViewerMedia}
         items={viewerItems}
-        initialIndex={viewerIndex ?? 0}
-        onClose={() => setViewerIndex(null)}
+        initialIndex={activeViewerIndex}
+        onClose={handleCloseViewer}
         onToggleSaved={(item) => handleToggleFlag(item, 'saved')}
         onToggleFavourite={(item) => handleToggleFlag(item, 'favourite')}
         onToggleMemory={handleToggleMemory}

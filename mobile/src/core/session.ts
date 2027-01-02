@@ -475,6 +475,20 @@ export async function sendReadReceipt(peer: PairedPeer, messageIds: string[]): P
   await flushOutbox().catch(() => {});
 }
 
+export async function sendOpenedReceipt(peer: PairedPeer, messageIds: string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(messageIds)).slice(0, 200);
+  if (uniqueIds.length === 0) return;
+  const outboxId = await generateId('open');
+  await enqueueOutbox({
+    id: outboxId,
+    kind: 'receipt',
+    peerId: peer.deviceId,
+    targetId: uniqueIds[0],
+    payloadJson: JSON.stringify({ messageIds: uniqueIds, status: 'opened' }),
+  });
+  await flushOutbox().catch(() => {});
+}
+
 export async function sendReaction(
   peer: PairedPeer,
   messageId: string,
@@ -803,7 +817,7 @@ export async function processIncomingEnvelope(
       if (!receipt || !Array.isArray(receipt.messageIds)) {
         return { chatChanged: false, vaultChanged: false, quarantined: true };
       }
-      if (receipt.status === 'delivered' || receipt.status === 'read') {
+      if (receipt.status === 'delivered' || receipt.status === 'read' || receipt.status === 'opened') {
         await Promise.all(
           receipt.messageIds
             .filter((id): id is string => typeof id === 'string')
@@ -1015,6 +1029,8 @@ export async function processIncomingEnvelope(
             isMoment,
             expiresAt: momentExpiresAt,
             messageId: envelope.id,
+            // Background download does NOT open the media (Snapchat-style tap-to-view)
+            openedAt: validMediaRef.mediaKind === 'audio' ? envelope.sentAt : null,
             createdAt: envelope.sentAt,
           });
           mediaState = 'done';
@@ -1044,6 +1060,7 @@ export async function processIncomingEnvelope(
         starred: false,
         isMoment,
         expiresAt: momentExpiresAt,
+        openedAt: mediaKind === 'audio' ? envelope.sentAt : null,
         createdAt: envelope.sentAt,
       };
       const saved = await saveMessage(stored);

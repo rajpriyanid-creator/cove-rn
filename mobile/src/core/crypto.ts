@@ -85,7 +85,7 @@ export interface MessagePayload {
 
 export interface ReceiptPayload {
   messageIds: string[];
-  status: 'delivered' | 'read';
+  status: 'delivered' | 'read' | 'opened';
 }
 
 export interface EditPayload {

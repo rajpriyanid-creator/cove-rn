@@ -63,6 +63,7 @@ import {
   sendEncryptedMessage,
   sendMessageDelete,
   sendMessageEdit,
+  sendOpenedReceipt,
   sendPinToggle,
   sendReaction,
   sendReadReceipt,
@@ -79,6 +80,7 @@ import {
   loadProfile,
   loadSettings,
   LocalProfile,
+  markMessageOpened,
   markMessagesReadLocally,
   PairedPeer,
   parseReactionsMap,
@@ -608,6 +610,7 @@ export function ChatScreen({
         starred: false,
         isMoment,
         expiresAt,
+        openedAt: null,
         createdAt: now,
       };
       await saveMessage(msg);
@@ -629,20 +632,33 @@ export function ChatScreen({
     return messages;
   }, [messages, starredMessages, showStarredOnly]);
 
-  const chatMediaItems = useMemo<ViewerMediaPayload[]>(
-    () =>
-      messages
-        .filter((m) => Boolean(m.mediaId) && (m.mediaKind === 'photo' || m.mediaKind === 'video'))
-        .map((m) => ({
-          id: m.id,
-          uri: m.mediaId!,
-          kind: m.mediaKind === 'video' ? 'video' : 'photo',
-          title: m.text || (m.mediaKind === 'video' ? 'Video Snap' : 'Photo Snap'),
-          isMoment: m.isMoment,
-          messageId: m.id,
-        })),
-    [messages],
-  );
+  const safeMsgPreview = useCallback((m: StoredMessage): string => {
+    if ((m.mediaKind === 'photo' || m.mediaKind === 'video') && !m.openedAt) {
+      return m.mediaKind === 'video' ? 'Video · Tap to view' : 'Photo · Tap to view';
+    }
+    return m.text.slice(0, 60);
+  }, []);
+
+  // Viewer swipe includes ONLY opened items, plus the one just tapped (zero unopened leaks)
+  const viewerSlideItems = useMemo<ViewerMediaPayload[]>(() => {
+    if (!viewerMedia) return [];
+    const opened = messages
+      .filter(
+        (m) =>
+          Boolean(m.mediaId) &&
+          (m.mediaKind === 'photo' || m.mediaKind === 'video') &&
+          (Boolean(m.openedAt) || m.id === viewerMedia.id),
+      )
+      .map((m) => ({
+        id: m.id,
+        uri: m.mediaId!,
+        kind: m.mediaKind === 'video' ? ('video' as const) : ('photo' as const),
+        title: m.text || (m.mediaKind === 'video' ? 'Video Snap' : 'Photo Snap'),
+        isMoment: m.isMoment,
+        messageId: m.id,
+      }));
+    return opened.length > 0 ? opened : [viewerMedia];
+  }, [messages, viewerMedia]);
 
   const handlePickGallerySend = async () => {
     const p = profileRef.current;
@@ -717,7 +733,7 @@ export function ChatScreen({
         direction: 'sent',
         text: captionText || (asMoment ? `24h ${kind === 'video' ? 'Video' : 'Photo'}` : kind === 'video' ? 'Video' : 'Photo'),
         replyToId: replyTarget?.id ?? null,
-        replyPreview: replyTarget?.text.slice(0, 60) ?? null,
+        replyPreview: replyTarget ? safeMsgPreview(replyTarget) : null,
         mediaId: stored.uri,
         mediaKind: kind,
         status: 'pending',
@@ -725,6 +741,7 @@ export function ChatScreen({
         starred: false,
         isMoment: asMoment,
         expiresAt,
+        openedAt: null,
         createdAt: now,
       };
       setReplyTarget(null);
@@ -885,7 +902,7 @@ export function ChatScreen({
       direction: 'sent',
       text,
       replyToId: replyTarget?.id ?? null,
-      replyPreview: replyTarget?.text.slice(0, 60) ?? null,
+      replyPreview: replyTarget ? safeMsgPreview(replyTarget) : null,
       mediaId: null,
       mediaKind: null,
       status: 'pending',
@@ -997,6 +1014,22 @@ export function ChatScreen({
       messageId: item.id,
     });
   }, []);
+
+  const handleCloseViewer = useCallback(async () => {
+    const active = viewerMedia;
+    setViewerMedia(null);
+    if (!active?.id) return;
+    const msg = messages.find((m) => m.id === active.id);
+    if (msg && !msg.openedAt && (msg.mediaKind === 'photo' || msg.mediaKind === 'video')) {
+      const openedAt = Date.now();
+      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, openedAt } : m)));
+      await markMessageOpened(msg.id, msg.mediaId, openedAt).catch(() => {});
+      const pr = peerRef.current;
+      if (pr && msg.direction === 'received' && settingsRef.current.readReceipts) {
+        sendOpenedReceipt(pr, [msg.id]).catch(() => {});
+      }
+    }
+  }, [viewerMedia, messages]);
 
   const handleReact = async (emoji: string) => {
     const item = actionTarget;
@@ -1423,7 +1456,7 @@ export function ChatScreen({
         >
           <Pin size={13} color={colors.warning} />
           <Text style={styles.pinBarText} numberOfLines={1}>
-            {pinnedMessages[0].text}
+            {safeMsgPreview(pinnedMessages[0])}
           </Text>
           {pinnedMessages.length > 1 && (
             <Text style={styles.pinCount}>{pinnedMessages.length} pinned</Text>
@@ -1579,7 +1612,7 @@ export function ChatScreen({
                   {editingTarget ? 'EDITING MESSAGE' : 'REPLYING TO'}
                 </Text>
                 <Text style={styles.replyBarPreview} numberOfLines={1}>
-                  {editingTarget ? editingTarget.text : replyTarget?.text}
+                  {editingTarget ? editingTarget.text : replyTarget ? safeMsgPreview(replyTarget) : ''}
                 </Text>
               </View>
               <Pressable
@@ -1709,13 +1742,13 @@ export function ChatScreen({
 
       <MediaViewerModal
         media={viewerMedia}
-        items={chatMediaItems}
+        items={viewerSlideItems}
         initialIndex={
           viewerMedia
-            ? Math.max(0, chatMediaItems.findIndex((x) => x.id === viewerMedia.id))
+            ? Math.max(0, viewerSlideItems.findIndex((x) => x.id === viewerMedia.id))
             : 0
         }
-        onClose={() => setViewerMedia(null)}
+        onClose={handleCloseViewer}
         onReply={(item) => {
           const target = messages.find((m) => m.id === item.messageId);
           setViewerMedia(null);

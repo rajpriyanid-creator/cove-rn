@@ -59,8 +59,9 @@ export interface StoredMessage {
   mediaKind?: MediaKind | null;
   mediaRefJson?: string | null;
   mediaState?: MediaState;
-  status: 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
+  status: 'pending' | 'sent' | 'delivered' | 'read' | 'opened' | 'failed';
   readReceiptSent?: boolean;
+  openedAt?: number | null;
   editedAt: number | null;
   starred: boolean;
   reactionsJson?: string | null;
@@ -87,6 +88,7 @@ export interface StoredMediaItem {
   expiresAt?: number | null;
   isSharedMemory?: boolean;
   messageId?: string | null;
+  openedAt?: number | null;
   createdAt: number;
 }
 
@@ -167,7 +169,7 @@ const SECURE_KEYS = {
   backupFileUri: 'cove_backup_file_uri',
 } as const;
 
-const CURRENT_SCHEMA_VERSION = 3;
+const CURRENT_SCHEMA_VERSION = 4;
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let cachedCipherVersion = 'unavailable';
@@ -360,6 +362,19 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
         ON media_items(expires_at);
       CREATE INDEX IF NOT EXISTS idx_media_memory
         ON media_items(is_shared_memory, created_at DESC);
+      PRAGMA user_version = 3;
+    `);
+  }
+
+  if (currentVersion < 4) {
+    // Part 2 (Snapchat-style tap-to-view): track opened_at; mark pre-existing media as already opened
+    await addColumnIfMissing(db, 'messages', 'opened_at', 'INTEGER');
+    await addColumnIfMissing(db, 'media_items', 'opened_at', 'INTEGER');
+    await db.execAsync(`
+      UPDATE messages SET opened_at = created_at
+        WHERE media_id IS NOT NULL AND opened_at IS NULL;
+      UPDATE media_items SET opened_at = created_at
+        WHERE opened_at IS NULL;
       PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};
     `);
   }
@@ -846,6 +861,7 @@ interface RawMessageRow {
   media_state: MediaState | null;
   status: StoredMessage['status'];
   read_receipt_sent: number;
+  opened_at: number | null;
   edited_at: number | null;
   starred: number;
   reactions_json: string | null;
@@ -871,6 +887,7 @@ function mapMsg(r: RawMessageRow): StoredMessage {
     mediaState: r.media_state ?? (r.media_id ? 'done' : 'none'),
     status: r.status,
     readReceiptSent: r.read_receipt_sent === 1,
+    openedAt: r.opened_at ?? null,
     editedAt: r.edited_at ?? null,
     starred: r.starred === 1,
     reactionsJson: r.reactions_json ?? null,
@@ -992,8 +1009,8 @@ export async function saveMessage(msg: StoredMessage): Promise<boolean> {
     `INSERT INTO messages (
       id, peer_id, sender_id, direction, text, reply_to_id, reply_preview,
       media_id, media_kind, media_ref_json, media_state, status, read_receipt_sent,
-      edited_at, starred, reactions_json, pinned, pinned_at, is_moment, expires_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      opened_at, edited_at, starred, reactions_json, pinned, pinned_at, is_moment, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       text = CASE
         WHEN messages.edited_at IS NOT NULL AND (excluded.edited_at IS NULL OR excluded.edited_at < messages.edited_at)
@@ -1008,6 +1025,7 @@ export async function saveMessage(msg: StoredMessage): Promise<boolean> {
         WHEN messages.media_state = 'done' THEN 'done'
         ELSE excluded.media_state
       END,
+      opened_at = COALESCE(messages.opened_at, excluded.opened_at),
       edited_at = CASE
         WHEN excluded.edited_at IS NOT NULL AND (messages.edited_at IS NULL OR excluded.edited_at > messages.edited_at)
         THEN excluded.edited_at
@@ -1017,9 +1035,10 @@ export async function saveMessage(msg: StoredMessage): Promise<boolean> {
       is_moment = MAX(messages.is_moment, excluded.is_moment),
       expires_at = COALESCE(messages.expires_at, excluded.expires_at),
       status = CASE
-        WHEN excluded.status = 'read' THEN 'read'
-        WHEN excluded.status = 'delivered' AND messages.status != 'read' THEN 'delivered'
-        WHEN excluded.status = 'sent' AND messages.status NOT IN ('read','delivered') THEN 'sent'
+        WHEN excluded.status = 'opened' THEN 'opened'
+        WHEN excluded.status = 'read' AND messages.status != 'opened' THEN 'read'
+        WHEN excluded.status = 'delivered' AND messages.status NOT IN ('read','opened') THEN 'delivered'
+        WHEN excluded.status = 'sent' AND messages.status NOT IN ('read','delivered','opened') THEN 'sent'
         WHEN excluded.status = 'failed' AND messages.status IN ('pending','failed') THEN 'failed'
         ELSE messages.status
       END
@@ -1038,6 +1057,7 @@ export async function saveMessage(msg: StoredMessage): Promise<boolean> {
       msg.mediaState ?? (msg.mediaId ? 'done' : 'none'),
       msg.status,
       msg.readReceiptSent ? 1 : 0,
+      msg.openedAt ?? null,
       editedAt,
       msg.starred ? 1 : 0,
       msg.reactionsJson ?? null,
@@ -1073,6 +1093,34 @@ export async function updateMessageMediaState(
  * When `expectedPeerId` is provided (remote receipt), strictly restricts to sent messages for that peer
  * and NEVER allows downgrading status to 'pending'/'failed'.
  */
+export async function markMessageOpened(
+  messageId?: string | null,
+  mediaUri?: string | null,
+  openedAt = Date.now(),
+): Promise<void> {
+  const db = await getDb();
+  if (messageId) {
+    await db.runAsync(
+      'UPDATE messages SET opened_at = COALESCE(opened_at, ?) WHERE id = ?',
+      [openedAt, messageId],
+    );
+    await db.runAsync(
+      'UPDATE media_items SET opened_at = COALESCE(opened_at, ?) WHERE message_id = ?',
+      [openedAt, messageId],
+    );
+  }
+  if (mediaUri) {
+    await db.runAsync(
+      'UPDATE messages SET opened_at = COALESCE(opened_at, ?) WHERE media_id = ?',
+      [openedAt, mediaUri],
+    );
+    await db.runAsync(
+      'UPDATE media_items SET opened_at = COALESCE(opened_at, ?) WHERE uri = ?',
+      [openedAt, mediaUri],
+    );
+  }
+}
+
 export async function updateMessageStatus(
   id: string,
   status: StoredMessage['status'],
@@ -1080,27 +1128,34 @@ export async function updateMessageStatus(
 ): Promise<void> {
   const db = await getDb();
   if (expectedPeerId) {
-    if (status === 'read') {
+    if (status === 'opened') {
       await db.runAsync(
-        "UPDATE messages SET status = 'read' WHERE id = ? AND peer_id = ? AND direction = 'sent'",
+        "UPDATE messages SET status = 'opened' WHERE id = ? AND peer_id = ? AND direction = 'sent'",
+        [id, expectedPeerId],
+      );
+    } else if (status === 'read') {
+      await db.runAsync(
+        "UPDATE messages SET status = 'read' WHERE id = ? AND peer_id = ? AND direction = 'sent' AND status != 'opened'",
         [id, expectedPeerId],
       );
     } else if (status === 'delivered') {
       await db.runAsync(
-        "UPDATE messages SET status = 'delivered' WHERE id = ? AND peer_id = ? AND direction = 'sent' AND status != 'read'",
+        "UPDATE messages SET status = 'delivered' WHERE id = ? AND peer_id = ? AND direction = 'sent' AND status NOT IN ('read','opened')",
         [id, expectedPeerId],
       );
     }
     return;
   }
 
-  if (status === 'read') {
-    await db.runAsync('UPDATE messages SET status = ? WHERE id = ?', ['read', id]);
+  if (status === 'opened') {
+    await db.runAsync("UPDATE messages SET status = 'opened' WHERE id = ?", [id]);
+  } else if (status === 'read') {
+    await db.runAsync("UPDATE messages SET status = 'read' WHERE id = ? AND status != 'opened'", [id]);
   } else if (status === 'delivered') {
-    await db.runAsync("UPDATE messages SET status = 'delivered' WHERE id = ? AND status != 'read'", [id]);
+    await db.runAsync("UPDATE messages SET status = 'delivered' WHERE id = ? AND status NOT IN ('read','opened')", [id]);
   } else if (status === 'sent') {
     await db.runAsync(
-      "UPDATE messages SET status = 'sent' WHERE id = ? AND status NOT IN ('read','delivered')",
+      "UPDATE messages SET status = 'sent' WHERE id = ? AND status NOT IN ('read','delivered','opened')",
       [id],
     );
   } else if (status === 'failed') {
@@ -1300,7 +1355,7 @@ export async function searchMessages(peerId: string, query: string, limit = 100)
   const db = await getDb();
   const pattern = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
   const rows = await db.getAllAsync<RawMessageRow>(
-    "SELECT * FROM messages WHERE peer_id = ? AND text LIKE ? ESCAPE '\\' ORDER BY created_at ASC, id ASC LIMIT ?",
+    "SELECT * FROM messages WHERE peer_id = ? AND text LIKE ? ESCAPE '\\' AND NOT (media_kind IN ('photo','video') AND opened_at IS NULL) ORDER BY created_at ASC, id ASC LIMIT ?",
     [peerId, pattern, limit],
   );
   return rows.map(mapMsg);
@@ -1498,6 +1553,7 @@ export async function listMediaItems(): Promise<StoredMediaItem[]> {
     expires_at: number | null;
     is_shared_memory: number;
     message_id: string | null;
+    opened_at: number | null;
     created_at: number;
   }>('SELECT * FROM media_items ORDER BY created_at DESC');
 
@@ -1517,6 +1573,7 @@ export async function listMediaItems(): Promise<StoredMediaItem[]> {
     expiresAt: r.expires_at ?? null,
     isSharedMemory: r.is_shared_memory === 1,
     messageId: r.message_id ?? null,
+    openedAt: r.opened_at ?? null,
     createdAt: r.created_at,
   }));
 }
@@ -1570,8 +1627,8 @@ export async function saveMediaItem(item: StoredMediaItem): Promise<void> {
   await db.runAsync(
     `INSERT INTO media_items (
       id, kind, uri, title, mime_type, size_bytes, saved, favourite, source, direction, encrypted,
-      is_moment, expires_at, is_shared_memory, message_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      is_moment, expires_at, is_shared_memory, message_id, opened_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       saved = excluded.saved,
       favourite = excluded.favourite,
@@ -1579,7 +1636,8 @@ export async function saveMediaItem(item: StoredMediaItem): Promise<void> {
       direction = excluded.direction,
       encrypted = MAX(media_items.encrypted, excluded.encrypted),
       is_shared_memory = MAX(media_items.is_shared_memory, excluded.is_shared_memory),
-      message_id = COALESCE(excluded.message_id, media_items.message_id)`,
+      message_id = COALESCE(excluded.message_id, media_items.message_id),
+      opened_at = COALESCE(media_items.opened_at, excluded.opened_at)`,
     [
       item.id,
       item.kind,
@@ -1596,6 +1654,7 @@ export async function saveMediaItem(item: StoredMediaItem): Promise<void> {
       item.expiresAt ?? null,
       item.isSharedMemory ? 1 : 0,
       item.messageId ?? null,
+      item.openedAt ?? null,
       item.createdAt,
     ],
   );

@@ -251,6 +251,7 @@ export function SnapScreen({ onSavedToVault, onSendToChat }: SnapScreenProps) {
       source: 'snap',
       direction,
       encrypted: stored.encrypted,
+      openedAt: direction === 'local' ? now : null,
       createdAt: now,
     });
     return { uri: stored.uri, kind: captured.kind };

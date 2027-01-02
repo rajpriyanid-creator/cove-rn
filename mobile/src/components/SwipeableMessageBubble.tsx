@@ -20,6 +20,7 @@ import {
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import * as Haptics from 'expo-haptics';
 import {
+  Camera,
   Check,
   CheckCheck,
   Clock,
@@ -125,7 +126,9 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   const hasMedia = Boolean(item.mediaId);
   const isVideo = item.mediaKind === 'video';
   const isAudio = item.mediaKind === 'audio';
-  const isBorderlessMedia = (hasMedia && !isAudio) || (
+  const isUnopenedMedia =
+    (item.mediaKind === 'photo' || item.mediaKind === 'video') && !item.openedAt;
+  const isBorderlessMedia = (!isUnopenedMedia && hasMedia && !isAudio) || (
     !hasMedia &&
     (item.mediaState === 'failed' || item.mediaState === 'expired' || item.mediaState === 'pending')
   );
@@ -139,12 +142,13 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
     return isVideo ? { w: 232, h: 162 } : { w: 226, h: 240 };
   });
 
+  // Never load or decrypt thumbnails for unopened Snapchat-style tap-to-view media
   const {
     uri: displayUri,
     failed: decryptFailed,
     retry: retryDecrypt,
   } = useDecryptedMediaUri(
-    hasMedia && !isAudio ? item.mediaId : null,
+    hasMedia && !isAudio && !isUnopenedMedia ? item.mediaId : null,
     isVideo ? 'video' : 'photo',
     undefined,
     true, // preferThumb for fast list rendering
@@ -274,6 +278,9 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
     const dim = overlay ? 'rgba(255,255,255,0.82)' : colors.textSecondary;
     const bright = overlay ? '#FFFFFF' : colors.textPrimary;
     if (!isSent) return null;
+    if (item.status === 'opened') {
+      return <CheckCheck size={12} color={bright} />;
+    }
     if (item.status === 'read' || item.status === 'delivered') {
       return <CheckCheck size={12} color={item.status === 'read' ? bright : dim} />;
     }
@@ -281,6 +288,17 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
     if (item.status === 'pending') return <Clock size={11} color={dim} />;
     return <Check size={12} color={colors.danger} />;
   };
+
+  const statusTextLabel =
+    isSent && (item.mediaKind === 'photo' || item.mediaKind === 'video')
+      ? item.status === 'opened'
+        ? 'Opened'
+        : item.status === 'delivered' || item.status === 'read'
+          ? 'Delivered'
+          : item.status === 'sent'
+            ? 'Sent'
+            : null
+      : null;
 
   const renderMetaContent = (overlay = false) => (
     <>
@@ -296,6 +314,9 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
             color={item.status === 'failed' ? colors.danger : overlay ? '#FFFFFF' : colors.textMuted}
           />
         </Pressable>
+      )}
+      {statusTextLabel && (
+        <Text style={[styles.editedTag, overlay && styles.overlayMetaText]}>{statusTextLabel}</Text>
       )}
       <Text style={[styles.msgTime, overlay && styles.overlayTimeText]}>
         {formatMsgTime(item.createdAt)}
@@ -340,7 +361,78 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
                 { transform: [{ translateX: tx }] },
               ]}
             >
-              {isBorderlessMedia ? (
+              {isUnopenedMedia ? (
+                <Pressable
+                  onPress={() => {
+                    if (hasFailedDownload) {
+                      if (item.mediaState === 'failed' && onRetryDownload) onRetryDownload(item);
+                    } else if (hasMedia) {
+                      onOpenMedia(item);
+                    }
+                  }}
+                  onLongPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    onOpenActions(item);
+                  }}
+                  delayLongPress={260}
+                  style={[
+                    styles.bubble,
+                    styles.coveredMediaCard,
+                    isSent ? styles.bubbleSent : styles.bubbleReceived,
+                    highlighted && styles.bubbleHighlighted,
+                  ]}
+                >
+                  {item.isMoment && item.expiresAt ? (
+                    <View style={styles.momentBadge}>
+                      <Clock size={10} color={colors.warning} />
+                      <Text style={styles.momentBadgeText}>
+                        24h moment · {formatMomentLeft(item.expiresAt)}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  <View style={styles.coveredRow}>
+                    <View style={styles.coveredIconWrap}>
+                      {isVideo ? (
+                        <Play size={15} color={colors.accentText} fill={colors.accentText} />
+                      ) : (
+                        <Camera size={15} color={colors.accentText} />
+                      )}
+                    </View>
+                    <Text style={styles.coveredTitle}>
+                      {hasFailedDownload
+                        ? item.mediaState === 'pending'
+                          ? 'Downloading…'
+                          : item.mediaState === 'expired'
+                            ? 'Media expired'
+                            : 'Tap to retry download'
+                        : isVideo
+                          ? 'Video · Tap to view'
+                          : 'Photo · Tap to view'}
+                    </Text>
+                  </View>
+
+                  {uploadProgress !== null && uploadProgress < 1 && (
+                    <View style={styles.coveredProgressRow}>
+                      <View style={styles.progressTrack}>
+                        <View
+                          style={[
+                            styles.progressFill,
+                            { width: `${Math.max(6, Math.round(uploadProgress * 100))}%` },
+                          ]}
+                        />
+                      </View>
+                      {onCancelUpload && (
+                        <Pressable onPress={() => onCancelUpload(item)} hitSlop={8}>
+                          <X size={13} color={colors.textSecondary} />
+                        </Pressable>
+                      )}
+                    </View>
+                  )}
+
+                  <View style={styles.msgFooter}>{renderMetaContent(false)}</View>
+                </Pressable>
+              ) : isBorderlessMedia ? (
                 <View style={[styles.borderlessWrap, highlighted && styles.mediaHighlighted]}>
                   {item.replyPreview && (
                     <View style={styles.mediaReplyPill}>
@@ -604,6 +696,35 @@ const styles = StyleSheet.create({
   },
   rowStart: {
     justifyContent: 'flex-start',
+  },
+  coveredMediaCard: {
+    minWidth: 205,
+    gap: 6,
+  },
+  coveredRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  coveredIconWrap: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  coveredTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    flexShrink: 1,
+  },
+  coveredProgressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 2,
   },
   borderlessWrap: {
     gap: 4,
