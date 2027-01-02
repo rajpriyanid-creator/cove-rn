@@ -112,15 +112,16 @@ export function stopRingVibration(): void {
 
 /**
  * Content-free generic notification for new encrypted message.
+ * Only attaches opaque messageId for jump-to-message on tap (zero content).
  */
-export async function showNewMessageNotification(): Promise<void> {
+export async function showNewMessageNotification(messageId?: string): Promise<void> {
   try {
     await configureNotifications();
     await Notifications.scheduleNotificationAsync({
       content: {
         title: 'Cove',
         body: 'New message',
-        data: { route: 'Chat', unreadJump: true },
+        data: { route: 'Chat', unreadJump: true, ...(messageId ? { messageId } : {}) },
         sound: 'default',
       },
       trigger: Platform.OS === 'android' ? { channelId: CHANNEL_MESSAGES } : null,
@@ -173,14 +174,16 @@ export async function showMissedCallNotification(kind: 'audio' | 'video'): Promi
 }
 
 export function subscribeNotificationResponses(handlers: {
-  onOpenChat?: () => void;
+  onOpenChat?: (messageId?: string) => void;
   onOpenCalls?: () => void;
   onAnswerCall?: () => void;
   onDeclineCall?: () => void;
 }): () => void {
   const sub = Notifications.addNotificationResponseReceivedListener((response) => {
     const actionId = response.actionIdentifier;
-    const data = response.notification.request.content.data as { route?: string } | undefined;
+    const data = response.notification.request.content.data as
+      | { route?: string; messageId?: string }
+      | undefined;
     if (actionId === ACTION_ANSWER) {
       handlers.onAnswerCall?.();
       return;
@@ -192,7 +195,7 @@ export function subscribeNotificationResponses(handlers: {
     if (data?.route === 'Calls') {
       handlers.onOpenCalls?.();
     } else if (data?.route === 'Chat' || data?.route === 'Call') {
-      handlers.onOpenChat?.();
+      handlers.onOpenChat?.(typeof data?.messageId === 'string' ? data.messageId : undefined);
     }
   });
   return () => sub.remove();

@@ -123,6 +123,8 @@ export interface AppSettings {
   appLockTimeoutSec: number;
   appLockBiometric: boolean;
   chatWallpaper: string;
+  muteMessagesUntil: number;
+  muteCallsUntil: number;
 }
 
 export interface AppLockPinMeta {
@@ -150,6 +152,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   appLockTimeoutSec: 60,
   appLockBiometric: true,
   chatWallpaper: '',
+  muteMessagesUntil: 0,
+  muteCallsUntil: 0,
 };
 
 const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
@@ -675,6 +679,8 @@ export async function loadSettings(): Promise<AppSettings> {
     if (row.key === 'appLockTimeoutSec') merged.appLockTimeoutSec = Number(row.value) || 0;
     if (row.key === 'appLockBiometric') merged.appLockBiometric = row.value === 'true';
     if (row.key === 'chatWallpaper') merged.chatWallpaper = row.value;
+    if (row.key === 'muteMessagesUntil') merged.muteMessagesUntil = Number(row.value) || 0;
+    if (row.key === 'muteCallsUntil') merged.muteCallsUntil = Number(row.value) || 0;
   }
   cachedSettings = merged;
   return merged;
@@ -692,6 +698,43 @@ export async function saveSetting<K extends keyof AppSettings>(
   if (cachedSettings) {
     cachedSettings = { ...cachedSettings, [key]: value };
   }
+}
+
+export async function getDraftState(
+  peerId: string,
+): Promise<{ text: string; replyToId: string | null }> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM settings WHERE key = ?',
+    [`draft_${peerId}`],
+  );
+  if (!row?.value) return { text: '', replyToId: null };
+  try {
+    const parsed = JSON.parse(row.value) as { text?: string; replyToId?: string | null };
+    return {
+      text: typeof parsed.text === 'string' ? parsed.text : '',
+      replyToId: typeof parsed.replyToId === 'string' ? parsed.replyToId : null,
+    };
+  } catch {
+    return { text: '', replyToId: null };
+  }
+}
+
+export async function saveDraftState(
+  peerId: string,
+  text: string,
+  replyToId: string | null,
+): Promise<void> {
+  const db = await getDb();
+  const key = `draft_${peerId}`;
+  if (!text.trim() && !replyToId) {
+    await db.runAsync('DELETE FROM settings WHERE key = ?', [key]);
+    return;
+  }
+  await db.runAsync(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    [key, JSON.stringify({ text, replyToId })],
+  );
 }
 
 interface RawPeerRow {

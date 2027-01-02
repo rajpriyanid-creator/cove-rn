@@ -25,14 +25,18 @@ import {
 import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Audio } from 'expo-av';
+import * as Clipboard from 'expo-clipboard';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import {
   ArrowDown,
   Camera,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   CornerUpLeft,
   Image as ImageIcon,
   KeyRound,
@@ -72,6 +76,7 @@ import {
   AppSettings,
   deleteMessageById,
   generateId,
+  getDraftState,
   getFirstUnreadMessageId,
   getPrimaryPeer,
   listMessagesPage,
@@ -84,6 +89,7 @@ import {
   markMessagesReadLocally,
   PairedPeer,
   parseReactionsMap,
+  saveDraftState,
   saveMediaItem,
   saveMessage,
   searchMessages,
@@ -99,6 +105,16 @@ import { webrtcCallManager } from '../core/webrtc';
 import { colors, radius, spacing } from '../theme/colors';
 
 const REACTION_EMOJIS = ['❤️', '😂', '😮', '😢', '🙏', '👍', '🔥'];
+
+function formatDateSeparator(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return 'Today';
+  const y = new Date(now);
+  y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+}
 const WALLPAPER_COLORS: Record<string, string> = {
   '': '#000000',
   obsidian: '#101218',
@@ -158,6 +174,8 @@ export function ChatScreen({
     appLockTimeoutSec: 60,
     appLockBiometric: true,
     chatWallpaper: '',
+    muteMessagesUntil: 0,
+    muteCallsUntil: 0,
   });
 
   const listRef = useRef<FlatList<StoredMessage> | null>(null);
@@ -198,6 +216,9 @@ export function ChatScreen({
 
   // Voice moment option (Feature #7 & #8)
   const [voiceIsMoment, setVoiceIsMoment] = useState(false);
+  const voiceSecRef = useRef(0);
+  const voiceIsMomentRef = useRef(false);
+  voiceIsMomentRef.current = voiceIsMoment;
 
   const [draft, setDraft] = useState('');
   const [replyTarget, setReplyTarget] = useState<StoredMessage | null>(null);
@@ -216,6 +237,15 @@ export function ChatScreen({
   const [galleryHd, setGalleryHd] = useState(false);
   const [galleryBusy, setGalleryBusy] = useState(false);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceLocked, setVoiceLocked] = useState(false);
+  const [voiceSlideHint, setVoiceSlideHint] = useState<'none' | 'cancel' | 'lock'>('none');
+  const voiceStartingRef = useRef(false);
+  const voiceActiveRef = useRef(false);
+  const voiceCanceledBySwipeRef = useRef(false);
+  const voiceLockedRef = useRef(false);
+  const draftLoadedForPeerRef = useRef<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const selecting = selectedIds.size > 0;
   const [replyDragging, setReplyDragging] = useState(false);
   const [voiceSec, setVoiceSec] = useState(0);
 
@@ -371,6 +401,19 @@ export function ChatScreen({
 
       if (!initialPositionedRef.current) {
         initialPositionedRef.current = true;
+        // Restore persisted unsent draft & reply target for this peer
+        if (draftLoadedForPeerRef.current !== primaryPeer.deviceId) {
+          draftLoadedForPeerRef.current = primaryPeer.deviceId;
+          getDraftState(primaryPeer.deviceId)
+            .then((saved) => {
+              if (saved.text) setDraft(saved.text);
+              if (saved.replyToId) {
+                const match = page.items.find((m) => m.id === saved.replyToId);
+                if (match) setReplyTarget(match);
+              }
+            })
+            .catch(() => {});
+        }
         const firstUnread = await getFirstUnreadMessageId(primaryPeer.deviceId);
         if (firstUnread) {
           setUnreadDividerId(firstUnread);
@@ -1160,8 +1203,66 @@ export function ChatScreen({
     }
   };
 
-  const handleStartVoice = async () => {
-    if (!peerRef.current || !profileRef.current || isRecordingVoice) return;
+  useEffect(() => {
+    const pr = peerRef.current;
+    if (!pr || !hydrated || draftLoadedForPeerRef.current !== pr.deviceId || editingTarget) return;
+    const t = setTimeout(() => {
+      saveDraftState(pr.deviceId, draft, replyTarget?.id ?? null).catch(() => {});
+    }, 350);
+    return () => clearTimeout(t);
+  }, [draft, replyTarget, hydrated, editingTarget]);
+
+  const toggleSelectMsg = useCallback((item: StoredMessage) => {
+    Haptics.selectionAsync().catch(() => {});
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(item.id)) next.delete(item.id);
+      else next.add(item.id);
+      return next;
+    });
+  }, []);
+
+  const handleBatchCopy = async () => {
+    const picked = messages.filter((m) => selectedIds.has(m.id) && m.text).map((m) => m.text);
+    setSelectedIds(new Set());
+    if (picked.length > 0) {
+      await Clipboard.setStringAsync(picked.join('\n'));
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    }
+  };
+
+  const handleBatchStar = async () => {
+    const ids = Array.from(selectedIds);
+    setSelectedIds(new Set());
+    for (const id of ids) {
+      await toggleMessageStar(id, true);
+    }
+    setMessages((prev) => prev.map((m) => (ids.includes(m.id) ? { ...m, starred: true } : m)));
+  };
+
+  const handleBatchDelete = () => {
+    const ids = Array.from(selectedIds);
+    coveAlert('Delete selected', `Delete ${ids.length} message(s) for you?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          setSelectedIds(new Set());
+          for (const id of ids) {
+            const target = messages.find((m) => m.id === id);
+            if (target) await performDelete(target, false);
+          }
+        },
+      },
+    ]);
+  };
+
+  const handleStartVoice = async (locked = false) => {
+    if (!peerRef.current || !profileRef.current || voiceStartingRef.current || voiceActiveRef.current) return;
+    voiceStartingRef.current = true;
+    voiceCanceledBySwipeRef.current = false;
+    voiceLockedRef.current = locked;
     try {
       const perm = await Audio.requestPermissionsAsync();
       if (!perm.granted) {
@@ -1176,36 +1277,57 @@ export function ChatScreen({
         Audio.RecordingOptionsPresets.HIGH_QUALITY,
       );
       recordingRef.current = recording;
+      voiceActiveRef.current = true;
       setVoiceSec(0);
+      voiceSecRef.current = 0;
       setVoiceIsMoment(false);
+      voiceIsMomentRef.current = false;
+      setVoiceLocked(locked);
+      setVoiceSlideHint('none');
       setIsRecordingVoice(true);
-      recTimerRef.current = setInterval(() => setVoiceSec((s) => s + 1), 1000);
+      recTimerRef.current = setInterval(() => {
+        voiceSecRef.current += 1;
+        setVoiceSec(voiceSecRef.current);
+      }, 1000);
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     } catch (err) {
       stopRecTimer();
+      voiceActiveRef.current = false;
       setIsRecordingVoice(false);
+      setVoiceLocked(false);
       coveAlert('Recording error', err instanceof Error ? err.message : 'Could not start recording');
+    } finally {
+      voiceStartingRef.current = false;
     }
   };
 
   const handleCancelVoice = async () => {
     stopRecTimer();
+    voiceActiveRef.current = false;
+    voiceLockedRef.current = false;
     const rec = recordingRef.current;
     recordingRef.current = null;
     setIsRecordingVoice(false);
+    setVoiceLocked(false);
+    setVoiceSlideHint('none');
     setVoiceSec(0);
     if (rec) await rec.stopAndUnloadAsync().catch(() => {});
   };
 
   const handleSendVoice = async () => {
     const rec = recordingRef.current;
-    const duration = voiceSec;
-    const asMoment = voiceIsMoment;
+    const duration = voiceSecRef.current;
+    const asMoment = voiceIsMomentRef.current;
     const p = profileRef.current;
     const pr = peerRef.current;
     stopRecTimer();
+    voiceActiveRef.current = false;
+    voiceLockedRef.current = false;
     recordingRef.current = null;
     setIsRecordingVoice(false);
+    setVoiceLocked(false);
+    setVoiceSlideHint('none');
+    voiceSecRef.current = 0;
     setVoiceSec(0);
     if (!rec || !p || !pr) return;
 
@@ -1273,29 +1395,93 @@ export function ChatScreen({
     }
   };
 
+  const handleActionCopy = async () => {
+    const item = actionTarget;
+    setActionTarget(null);
+    if (!item?.text) return;
+    await Clipboard.setStringAsync(item.text);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+  };
+
+  const micHoldGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .runOnJS(true)
+        .minDistance(0)
+        .onBegin(() => {
+          voiceCanceledBySwipeRef.current = false;
+          handleStartVoice(false).catch(() => {});
+        })
+        .onUpdate((e) => {
+          if (!voiceActiveRef.current || voiceLockedRef.current) return;
+          if (e.translationX < -72) {
+            voiceCanceledBySwipeRef.current = true;
+            setVoiceSlideHint('cancel');
+            handleCancelVoice().catch(() => {});
+          } else if (e.translationY < -64) {
+            voiceLockedRef.current = true;
+            setVoiceLocked(true);
+            setVoiceSlideHint('lock');
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+          } else if (e.translationX < -24) {
+            setVoiceSlideHint('cancel');
+          } else if (e.translationY < -24) {
+            setVoiceSlideHint('lock');
+          } else {
+            setVoiceSlideHint('none');
+          }
+        })
+        .onEnd(() => {
+          if (voiceCanceledBySwipeRef.current || voiceLockedRef.current) return;
+          if (voiceActiveRef.current) {
+            handleSendVoice().catch(() => {});
+          }
+        }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
   const renderMessage = useCallback(
-    ({ item }: { item: StoredMessage }) => (
-      <SwipeableMessageBubble
-        item={item}
-        highlighted={highlightedId === item.id}
-        showUnreadDivider={!showStarredOnly && unreadDividerId === item.id}
-        uploadProgress={uploadProgressMap[item.id] ?? null}
-        onCancelUpload={handleCancelUpload}
-        onReply={handleReply}
-        onOpenActions={handleOpenActions}
-        onOpenMedia={handleOpenMedia}
-        onRetry={handleRetryMessage}
-        onRetryDownload={handleRetryDownload}
-        onReplyDragChange={handleReplyDragChange}
-      />
-    ),
+    ({ item, index }: { item: StoredMessage; index: number }) => {
+      const prev = index > 0 ? filteredMessages[index - 1] : null;
+      const curDay = new Date(item.createdAt).toDateString();
+      const prevDay = prev ? new Date(prev.createdAt).toDateString() : null;
+      const dateHeaderLabel = curDay !== prevDay ? formatDateSeparator(item.createdAt) : null;
+      return (
+        <SwipeableMessageBubble
+          item={item}
+          highlighted={highlightedId === item.id}
+          showUnreadDivider={!showStarredOnly && unreadDividerId === item.id}
+          dateHeaderLabel={dateHeaderLabel}
+          selecting={selecting}
+          selected={selectedIds.has(item.id)}
+          uploadProgress={uploadProgressMap[item.id] ?? null}
+          onCancelUpload={handleCancelUpload}
+          onReply={handleReply}
+          onPressReplyQuote={(rid) => {
+            jumpToId(rid).catch(() => {});
+          }}
+          onToggleSelect={toggleSelectMsg}
+          onOpenActions={handleOpenActions}
+          onOpenMedia={handleOpenMedia}
+          onRetry={handleRetryMessage}
+          onRetryDownload={handleRetryDownload}
+          onReplyDragChange={handleReplyDragChange}
+        />
+      );
+    },
     [
+      filteredMessages,
       highlightedId,
       showStarredOnly,
       unreadDividerId,
+      selecting,
+      selectedIds,
       uploadProgressMap,
       handleCancelUpload,
       handleReply,
+      jumpToId,
+      toggleSelectMsg,
       handleOpenActions,
       handleOpenMedia,
       handleRetryMessage,
@@ -1359,6 +1545,28 @@ export function ChatScreen({
       )}
 
       <View style={styles.header}>
+        {selecting ? (
+          <>
+            <View style={styles.headerLeft}>
+              <Pressable onPress={() => setSelectedIds(new Set())} style={styles.hdrBtn}>
+                <X size={16} color={colors.textPrimary} />
+              </Pressable>
+              <Text style={styles.title}>{selectedIds.size} selected</Text>
+            </View>
+            <View style={styles.headerActions}>
+              <Pressable onPress={handleBatchCopy} style={styles.hdrBtn} accessibilityLabel="Copy selected">
+                <Copy size={15} color={colors.textPrimary} />
+              </Pressable>
+              <Pressable onPress={handleBatchStar} style={styles.hdrBtn} accessibilityLabel="Star selected">
+                <Star size={15} color={colors.warning} />
+              </Pressable>
+              <Pressable onPress={handleBatchDelete} style={styles.hdrBtn} accessibilityLabel="Delete selected">
+                <Trash2 size={15} color={colors.danger} />
+              </Pressable>
+            </View>
+          </>
+        ) : (
+        <>
         <View style={styles.headerLeft}>
           <View style={styles.avatar}>
             {avatarUri ? (
@@ -1413,6 +1621,8 @@ export function ChatScreen({
             <ShieldCheck size={12} color={colors.textPrimary} />
             <Text style={styles.verifiedText}>E2EE</Text>
           </View>
+        )}
+        </>
         )}
       </View>
 
@@ -1638,7 +1848,16 @@ export function ChatScreen({
                 </Pressable>
                 <View style={styles.recordingBar}>
                   <View style={styles.recDot} />
-                  <Text style={styles.recText}>{formatRecTime(voiceSec)}</Text>
+                  <Text style={styles.recText}>
+                    {formatRecTime(voiceSec)}
+                    {!voiceLocked && voiceSlideHint === 'cancel'
+                      ? ' · Cancel'
+                      : !voiceLocked && voiceSlideHint === 'lock'
+                        ? ' · Locked'
+                        : voiceLocked
+                          ? ' · Locked'
+                          : ' · ← Cancel  ↑ Lock'}
+                  </Text>
                   <Pressable
                     onPress={() => setVoiceIsMoment((v) => !v)}
                     style={[styles.voiceMomentChip, voiceIsMoment && styles.voiceMomentActive]}
@@ -1675,9 +1894,11 @@ export function ChatScreen({
                     <Send size={16} color={colors.accentText} />
                   </Pressable>
                 ) : (
-                  <Pressable onPress={handleStartVoice} style={styles.composerIconBtn} accessibilityLabel="Record voice message">
-                    <Mic size={18} color={colors.textPrimary} />
-                  </Pressable>
+                  <GestureDetector gesture={micHoldGesture}>
+                    <View style={styles.composerIconBtn} accessibilityLabel="Hold to record voice message">
+                      <Mic size={18} color={colors.textPrimary} />
+                    </View>
+                  </GestureDetector>
                 )}
               </>
             )}
@@ -1711,6 +1932,23 @@ export function ChatScreen({
             >
               <CornerUpLeft size={18} color={colors.textPrimary} />
               <Text style={styles.sheetText}>Reply</Text>
+            </Pressable>
+            {actionTarget?.text ? (
+              <Pressable style={styles.sheetRow} onPress={handleActionCopy}>
+                <Copy size={18} color={colors.textPrimary} />
+                <Text style={styles.sheetText}>Copy</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              style={styles.sheetRow}
+              onPress={() => {
+                const target = actionTarget;
+                setActionTarget(null);
+                if (target) toggleSelectMsg(target);
+              }}
+            >
+              <Check size={18} color={colors.textPrimary} />
+              <Text style={styles.sheetText}>Select</Text>
             </Pressable>
             {actionTarget?.direction === 'sent' && !actionTarget.mediaId && (
               <Pressable style={styles.sheetRow} onPress={handleActionEdit}>

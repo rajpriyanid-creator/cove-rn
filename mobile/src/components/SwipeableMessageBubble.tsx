@@ -12,6 +12,7 @@ import {
   ActivityIndicator,
   Animated,
   Image,
+  Linking,
   Pressable,
   StyleSheet,
   Text,
@@ -32,6 +33,7 @@ import {
   Star,
   X,
 } from 'lucide-react-native';
+import { coveAlert } from './CoveDialog';
 import { getImageDimensions } from '../core/media';
 import { useDecryptedMediaUri } from '../hooks/useDecryptedMediaUri';
 import { parseReactionsMap, StoredMessage } from '../core/storage';
@@ -99,9 +101,14 @@ interface SwipeableMessageBubbleProps {
   item: StoredMessage;
   highlighted?: boolean;
   showUnreadDivider?: boolean;
+  dateHeaderLabel?: string | null;
+  selecting?: boolean;
+  selected?: boolean;
   uploadProgress?: number | null;
   onCancelUpload?: (item: StoredMessage) => void;
   onReply: (item: StoredMessage) => void;
+  onPressReplyQuote?: (replyToId: string) => void;
+  onToggleSelect?: (item: StoredMessage) => void;
   onOpenActions: (item: StoredMessage) => void;
   onOpenMedia: (item: StoredMessage) => void;
   onRetry: (item: StoredMessage) => void;
@@ -109,13 +116,53 @@ interface SwipeableMessageBubbleProps {
   onReplyDragChange?: (dragging: boolean) => void;
 }
 
+const URL_REGEX = /(https?:\/\/[^\s<>'"]+)/gi;
+
+function LinkedMessageText({ text, style }: { text: string; style: any }) {
+  const parts = useMemo(() => text.split(URL_REGEX), [text]);
+  if (parts.length === 1) return <Text style={style}>{text}</Text>;
+  return (
+    <Text style={style}>
+      {parts.map((part, i) => {
+        if (/^https?:\/\//i.test(part)) {
+          return (
+            <Text
+              key={i}
+              style={styles.linkText}
+              onPress={() => {
+                coveAlert('Open external link?', part, [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Open',
+                    onPress: () => {
+                      Linking.openURL(part).catch(() => {});
+                    },
+                  },
+                ]);
+              }}
+            >
+              {part}
+            </Text>
+          );
+        }
+        return <Text key={i}>{part}</Text>;
+      })}
+    </Text>
+  );
+}
+
 export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble({
   item,
   highlighted = false,
   showUnreadDivider = false,
+  dateHeaderLabel = null,
+  selecting = false,
+  selected = false,
   uploadProgress = null,
   onCancelUpload,
   onReply,
+  onPressReplyQuote,
+  onToggleSelect,
   onOpenActions,
   onOpenMedia,
   onRetry,
@@ -332,6 +379,14 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
 
   return (
     <View>
+      {dateHeaderLabel && (
+        <View style={styles.datePillWrap}>
+          <View style={styles.datePill}>
+            <Text style={styles.datePillText}>{dateHeaderLabel}</Text>
+          </View>
+        </View>
+      )}
+
       {showUnreadDivider && (
         <View style={styles.unreadDivider}>
           <View style={styles.unreadLine} />
@@ -352,7 +407,16 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
         </Animated.View>
 
         {/* Attach pan gesture ONLY to the bubble column, never the full 100%-wide row */}
-        <View style={[styles.bubbleRow, isSent ? styles.rowEnd : styles.rowStart]}>
+        <Pressable
+          disabled={!selecting}
+          onPress={() => onToggleSelect?.(item)}
+          style={[styles.bubbleRow, isSent ? styles.rowEnd : styles.rowStart]}
+        >
+          {selecting && (
+            <View style={[styles.selectCheck, selected && styles.selectCheckActive]}>
+              {selected && <Check size={12} color={colors.accentText} />}
+            </View>
+          )}
           <GestureDetector gesture={panGesture}>
             <Animated.View
               style={[
@@ -435,11 +499,15 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
               ) : isBorderlessMedia ? (
                 <View style={[styles.borderlessWrap, highlighted && styles.mediaHighlighted]}>
                   {item.replyPreview && (
-                    <View style={styles.mediaReplyPill}>
+                    <Pressable
+                      disabled={!item.replyToId || !onPressReplyQuote}
+                      onPress={() => item.replyToId && onPressReplyQuote?.(item.replyToId)}
+                      style={styles.mediaReplyPill}
+                    >
                       <Text style={styles.replyQuoteText} numberOfLines={2}>
                         {item.replyPreview}
                       </Text>
-                    </View>
+                    </Pressable>
                   )}
 
                   {hasFailedDownload ? (
@@ -610,17 +678,21 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
                   ) : null}
 
                   {item.replyPreview && (
-                    <View style={styles.replyQuote}>
+                    <Pressable
+                      disabled={!item.replyToId || !onPressReplyQuote}
+                      onPress={() => item.replyToId && onPressReplyQuote?.(item.replyToId)}
+                      style={styles.replyQuote}
+                    >
                       <Text style={styles.replyQuoteText} numberOfLines={2}>
                         {item.replyPreview}
                       </Text>
-                    </View>
+                    </Pressable>
                   )}
 
                   {isAudio && item.mediaId ? (
                     <VoiceNoteBubble uri={item.mediaId} label={item.text} />
                   ) : (
-                    <Text style={styles.msgText}>{item.text}</Text>
+                    <LinkedMessageText text={item.text} style={styles.msgText} />
                   )}
 
                   <View style={styles.msgFooter}>{renderMetaContent(false)}</View>
@@ -641,7 +713,7 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
               )}
             </Animated.View>
           </GestureDetector>
-        </View>
+        </Pressable>
       </View>
     </View>
   );
@@ -653,6 +725,43 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.sm,
     marginVertical: spacing.md,
+  },
+  datePillWrap: {
+    alignItems: 'center',
+    marginVertical: spacing.sm,
+  },
+  datePill: {
+    backgroundColor: 'rgba(28,28,30,0.9)',
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.full,
+    paddingHorizontal: 12,
+    paddingVertical: 3,
+  },
+  datePillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: colors.textSecondary,
+    letterSpacing: 0.3,
+  },
+  selectCheck: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: colors.borderStrong,
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'center',
+    marginRight: 8,
+  },
+  selectCheckActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  linkText: {
+    color: '#60A5FA',
+    textDecorationLine: 'underline',
   },
   unreadLine: {
     flex: 1,

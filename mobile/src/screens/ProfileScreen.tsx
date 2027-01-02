@@ -103,6 +103,8 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
     appLockTimeoutSec: 60,
     appLockBiometric: true,
     chatWallpaper: '',
+    muteMessagesUntil: 0,
+    muteCallsUntil: 0,
   });
   const [secStatus, setSecStatus] = useState<StorageSecurityStatus | null>(null);
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
@@ -603,6 +605,72 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
               <Text style={styles.healthText}>{healthStatus}</Text>
             </View>
           ) : null}
+        </View>
+
+        <View style={styles.card}>
+          <View style={styles.cardHeader}>
+            <Shield size={16} color={colors.textPrimary} />
+            <Text style={styles.cardTitle}>NOTIFICATION MUTE</Text>
+          </View>
+          <Text style={styles.toggleSub}>
+            Mute message alerts separately. Calls still ring unless muted below.
+          </Text>
+          <Text style={[styles.label, { marginTop: spacing.sm }]}>Messages</Text>
+          <View style={styles.chipRow}>
+            {[
+              { label: 'Off', val: 0 },
+              { label: '1h', val: Date.now() + 3600_000 },
+              { label: '8h', val: Date.now() + 8 * 3600_000 },
+              { label: 'Always', val: -1 },
+            ].map((opt) => {
+              const active =
+                opt.val === 0
+                  ? settings.muteMessagesUntil === 0 || (settings.muteMessagesUntil > 0 && settings.muteMessagesUntil < Date.now())
+                  : opt.val === -1
+                    ? settings.muteMessagesUntil === -1
+                    : settings.muteMessagesUntil > Date.now() &&
+                      Math.abs(settings.muteMessagesUntil - opt.val) < 1800_000;
+              return (
+                <Pressable
+                  key={`mm-${opt.label}`}
+                  onPress={() => handleToggle('muteMessagesUntil', opt.val)}
+                  style={[styles.optChip, active && styles.optChipActive]}
+                >
+                  <Text style={[styles.optChipText, active && styles.optChipTextActive]}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <Text style={[styles.label, { marginTop: spacing.sm }]}>Calls</Text>
+          <View style={styles.chipRow}>
+            {[
+              { label: 'Off', val: 0 },
+              { label: '1h', val: Date.now() + 3600_000 },
+              { label: '8h', val: Date.now() + 8 * 3600_000 },
+              { label: 'Always', val: -1 },
+            ].map((opt) => {
+              const active =
+                opt.val === 0
+                  ? settings.muteCallsUntil === 0 || (settings.muteCallsUntil > 0 && settings.muteCallsUntil < Date.now())
+                  : opt.val === -1
+                    ? settings.muteCallsUntil === -1
+                    : settings.muteCallsUntil > Date.now() &&
+                      Math.abs(settings.muteCallsUntil - opt.val) < 1800_000;
+              return (
+                <Pressable
+                  key={`mc-${opt.label}`}
+                  onPress={() => handleToggle('muteCallsUntil', opt.val)}
+                  style={[styles.optChip, active && styles.optChipActive]}
+                >
+                  <Text style={[styles.optChipText, active && styles.optChipTextActive]}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
         </View>
 
         <View style={styles.card}>

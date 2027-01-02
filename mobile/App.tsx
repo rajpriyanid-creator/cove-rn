@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, InteractionManager, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, InteractionManager, Keyboard, Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
@@ -337,7 +337,13 @@ function CoveNavigator() {
         if (res.chatChanged) setChatRefresh((n) => n + 1);
         if (res.vaultChanged) setVaultRefresh((n) => n + 1);
         if (res.msg && AppState.currentState !== 'active') {
-          showNewMessageNotification().catch(() => {});
+          const s = await loadSettings().catch(() => null);
+          const muted =
+            Boolean(s?.muteMessagesUntil) &&
+            (s!.muteMessagesUntil === -1 || s!.muteMessagesUntil > Date.now());
+          if (!muted) {
+            showNewMessageNotification(res.msg.id).catch(() => {});
+          }
         }
       },
       onCallSignal: async (fromDeviceId, envelope) => {
@@ -348,6 +354,9 @@ function CoveNavigator() {
     });
 
     const unsubNotif = subscribeNotificationResponses({
+      onOpenChat: (msgId) => {
+        if (msgId) setJumpToMessageId(msgId);
+      },
       onAnswerCall: () => {
         webrtcCallManager.acceptIncomingCall().catch(() => {});
       },
@@ -356,9 +365,46 @@ function CoveNavigator() {
       },
     });
 
+    const handleIncomingUrl = (url: string | null) => {
+      if (!url || !url.startsWith('cove://share')) return;
+      try {
+        const qIdx = url.indexOf('?');
+        if (qIdx < 0) return;
+        const params = new URLSearchParams(url.slice(qIdx + 1));
+        const sharedText = params.get('text');
+        const sharedUri = params.get('uri');
+        if (sharedUri) {
+          const isVid = /\.(mp4|mov|mkv|webm)$/i.test(sharedUri);
+          coveAlert('Send shared media?', 'Review this item before sending it encrypted to your contact.', [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Send to Chat',
+              onPress: () => {
+                setPendingSnap({
+                  id: `share_${Date.now()}`,
+                  uri: sharedUri,
+                  kind: isVid ? 'video' : 'photo',
+                  isMoment: false,
+                  caption: sharedText || undefined,
+                });
+              },
+            },
+          ]);
+        } else if (sharedText) {
+          coveAlert('Share text into Cove?', sharedText.slice(0, 120), [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'OK' },
+          ]);
+        }
+      } catch {}
+    };
+    Linking.getInitialURL().then(handleIncomingUrl).catch(() => {});
+    const linkSub = Linking.addEventListener('url', (ev) => handleIncomingUrl(ev.url));
+
     return () => {
       netSub.remove();
       appStateSub.remove();
+      linkSub.remove();
       unsubRelay();
       unsubNotif();
     };

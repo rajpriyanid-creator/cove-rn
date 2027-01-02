@@ -24,7 +24,7 @@ import {
   stopRingVibration,
 } from './notifications';
 import { IceCandidatePayload, relayClient, SignalPayload } from './relay';
-import { generateId, loadProfile, saveCall } from './storage';
+import { generateId, loadProfile, loadSettings, saveCall } from './storage';
 
 export type ActiveCallPhase = 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
 
@@ -413,8 +413,14 @@ class CoveWebRtcManager {
         error: null,
       });
 
-      startRingVibration();
-      showIncomingCallNotification(signal.callId, signal.callType).catch(() => {});
+      const settings = await loadSettings().catch(() => null);
+      const callsMuted =
+        Boolean(settings?.muteCallsUntil) &&
+        (settings!.muteCallsUntil === -1 || settings!.muteCallsUntil > Date.now());
+      if (!callsMuted) {
+        startRingVibration();
+        showIncomingCallNotification(signal.callId, signal.callType).catch(() => {});
+      }
 
       this.ringTimeout = setTimeout(() => {
         if (!this.isStale(incomingGen, signal.callId) && this.snapshot.phase === 'ringing') {
