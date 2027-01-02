@@ -105,6 +105,7 @@ interface SwipeableMessageBubbleProps {
   onOpenMedia: (item: StoredMessage) => void;
   onRetry: (item: StoredMessage) => void;
   onRetryDownload?: (item: StoredMessage) => void;
+  onReplyDragChange?: (dragging: boolean) => void;
 }
 
 export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble({
@@ -118,6 +119,7 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
   onOpenMedia,
   onRetry,
   onRetryDownload,
+  onReplyDragChange,
 }: SwipeableMessageBubbleProps) {
   const isSent = item.direction === 'sent';
   const hasMedia = Boolean(item.mediaId);
@@ -183,13 +185,37 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
 
   const tx = useRef(new Animated.Value(0)).current;
   const triggeredRef = useRef(false);
+  const draggingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        onReplyDragChange?.(false);
+      }
+    };
+  }, [onReplyDragChange]);
+
+  const setDragging = (active: boolean) => {
+    if (draggingRef.current !== active) {
+      draggingRef.current = active;
+      onReplyDragChange?.(active);
+    }
+  };
 
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
         .runOnJS(true)
-        .activeOffsetX([24, 999])
+        // Correct RNGH 2.20 API: single positive number = drag right >= 14px activates;
+        // failOffsetX(-10) hands left drags immediately to the tab pager (Chat -> Vault);
+        // failOffsetY([-10, 10]) hands vertical drags immediately to the FlatList scroll.
+        .activeOffsetX(14)
+        .failOffsetX(-10)
         .failOffsetY([-10, 10])
+        .onStart(() => {
+          setDragging(true);
+        })
         .onUpdate((e) => {
           if (e.translationX <= 0) {
             tx.setValue(0);
@@ -211,6 +237,7 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
             e.translationX >= REPLY_THRESHOLD &&
             Math.abs(e.translationX) > Math.abs(e.translationY) * 1.4;
           triggeredRef.current = false;
+          setDragging(false);
           Animated.spring(tx, {
             toValue: 0,
             useNativeDriver: true,
@@ -220,7 +247,8 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
           if (clearlyHorizontal) onReply(item);
         })
         .onFinalize(() => {
-          if (triggeredRef.current) triggeredRef.current = false;
+          triggeredRef.current = false;
+          setDragging(false);
           Animated.spring(tx, {
             toValue: 0,
             useNativeDriver: true,
@@ -228,7 +256,7 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
             bounciness: 4,
           }).start();
         }),
-    [item, onReply, tx],
+    [item, onReply, onReplyDragChange, tx],
   );
 
   const iconOpacity = tx.interpolate({
@@ -302,15 +330,16 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
           <CornerUpLeft size={16} color={colors.textPrimary} />
         </Animated.View>
 
-        <GestureDetector gesture={panGesture}>
-          <Animated.View
-            style={[
-              styles.bubbleRow,
-              isSent ? styles.rowEnd : styles.rowStart,
-              { transform: [{ translateX: tx }] },
-            ]}
-          >
-            <View style={[styles.bubbleColumn, isBorderlessMedia && styles.mediaColumn]}>
+        {/* Attach pan gesture ONLY to the bubble column, never the full 100%-wide row */}
+        <View style={[styles.bubbleRow, isSent ? styles.rowEnd : styles.rowStart]}>
+          <GestureDetector gesture={panGesture}>
+            <Animated.View
+              style={[
+                styles.bubbleColumn,
+                isBorderlessMedia && styles.mediaColumn,
+                { transform: [{ translateX: tx }] },
+              ]}
+            >
               {isBorderlessMedia ? (
                 <View style={[styles.borderlessWrap, highlighted && styles.mediaHighlighted]}>
                   {item.replyPreview && (
@@ -518,9 +547,9 @@ export const SwipeableMessageBubble = React.memo(function SwipeableMessageBubble
                   ))}
                 </View>
               )}
-            </View>
-          </Animated.View>
-        </GestureDetector>
+            </Animated.View>
+          </GestureDetector>
+        </View>
       </View>
     </View>
   );

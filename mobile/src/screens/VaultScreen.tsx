@@ -520,6 +520,7 @@ export function VaultScreen({
 
       <ScrollView
         horizontal
+        nestedScrollEnabled
         showsHorizontalScrollIndicator={false}
         style={styles.filterBar}
         contentContainerStyle={styles.filterContent}
@@ -556,7 +557,7 @@ export function VaultScreen({
                 <Sparkles size={13} color={colors.warning} />
                 <Text style={styles.memTitle}>SHARED MEMORIES</Text>
               </View>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.memStrip}>
+              <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} contentContainerStyle={styles.memStrip}>
                 {memories.map((m) => (
                   <Pressable
                     key={m.id}

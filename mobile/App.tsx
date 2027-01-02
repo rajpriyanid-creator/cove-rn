@@ -170,6 +170,19 @@ function CoveNavigator() {
     caption?: string;
   } | null>(null);
   const [jumpToMessageId, setJumpToMessageId] = useState<string | null>(null);
+  const [chatSwipeLocked, setChatSwipeLocked] = useState(false);
+  const [kbOpen, setKbOpen] = useState(false);
+
+  useEffect(() => {
+    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const s1 = Keyboard.addListener(showEv, () => setKbOpen(true));
+    const s2 = Keyboard.addListener(hideEv, () => setKbOpen(false));
+    return () => {
+      s1.remove();
+      s2.remove();
+    };
+  }, []);
 
   const handleSavedToVault = useCallback(() => setVaultRefresh((n) => n + 1), []);
   const handleConsumePendingSnap = useCallback(() => setPendingSnap(null), []);
@@ -178,6 +191,9 @@ function CoveNavigator() {
   const handleCallEnded = useCallback(() => setCallsRefresh((n) => n + 1), []);
   const handlePeerChanged = useCallback((p: PairedPeer | null) => {
     peerRef.current = p;
+  }, []);
+  const handleChatSwipeLockChange = useCallback((locked: boolean) => {
+    setChatSwipeLocked(locked);
   }, []);
 
   useEffect(() => {
@@ -356,7 +372,7 @@ function CoveNavigator() {
           tabBarPosition="bottom"
           tabBar={renderTabBar}
           screenOptions={{
-            swipeEnabled: true,
+            swipeEnabled: !kbOpen && !chatSwipeLocked,
             lazy: true,
             animationEnabled: false,
             sceneStyle: { backgroundColor: colors.bgPrimary },
@@ -377,7 +393,7 @@ function CoveNavigator() {
               />
             )}
           </Tab.Screen>
-          <Tab.Screen name="Chat" options={{ swipeEnabled: false }}>
+          <Tab.Screen name="Chat" options={{ swipeEnabled: !kbOpen && !chatSwipeLocked }}>
             {({ navigation }) => (
               <ChatScreen
                 onOpenSnap={() => navigation.navigate('Snap')}
@@ -389,6 +405,7 @@ function CoveNavigator() {
                 refreshToken={chatRefresh}
                 onPeerChanged={handlePeerChanged}
                 onMediaChanged={handleSavedToVault}
+                onSwipeLockChange={handleChatSwipeLockChange}
               />
             )}
           </Tab.Screen>

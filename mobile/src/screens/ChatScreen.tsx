@@ -120,6 +120,7 @@ interface ChatScreenProps {
   refreshToken?: number;
   onPeerChanged?: (peer: PairedPeer | null) => void;
   onMediaChanged?: () => void;
+  onSwipeLockChange?: (locked: boolean) => void;
 }
 
 export function ChatScreen({
@@ -132,6 +133,7 @@ export function ChatScreen({
   refreshToken = 0,
   onPeerChanged,
   onMediaChanged,
+  onSwipeLockChange,
 }: ChatScreenProps) {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
@@ -212,7 +214,19 @@ export function ChatScreen({
   const [galleryHd, setGalleryHd] = useState(false);
   const [galleryBusy, setGalleryBusy] = useState(false);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [replyDragging, setReplyDragging] = useState(false);
   const [voiceSec, setVoiceSec] = useState(0);
+
+  useEffect(() => {
+    onSwipeLockChange?.(isRecordingVoice || replyDragging);
+    return () => {
+      onSwipeLockChange?.(false);
+    };
+  }, [isRecordingVoice, replyDragging, onSwipeLockChange]);
+
+  const handleReplyDragChange = useCallback((dragging: boolean) => {
+    setReplyDragging(dragging);
+  }, []);
   const [relayState, setRelayState] = useState<RelayConnectionState>(relayClient.connectionState);
   const [peerOnline, setPeerOnline] = useState(false);
   const [peerLastSeen, setPeerLastSeen] = useState<number | null>(null);
@@ -1239,6 +1253,7 @@ export function ChatScreen({
         onOpenMedia={handleOpenMedia}
         onRetry={handleRetryMessage}
         onRetryDownload={handleRetryDownload}
+        onReplyDragChange={handleReplyDragChange}
       />
     ),
     [
@@ -1252,6 +1267,7 @@ export function ChatScreen({
       handleOpenMedia,
       handleRetryMessage,
       handleRetryDownload,
+      handleReplyDragChange,
     ],
   );
 
