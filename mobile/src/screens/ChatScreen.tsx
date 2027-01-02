@@ -1441,6 +1441,13 @@ export function ChatScreen({
     [],
   );
 
+  const handlePressReplyQuote = useCallback(
+    (rid: string) => {
+      jumpToId(rid).catch(() => {});
+    },
+    [jumpToId],
+  );
+
   const renderMessage = useCallback(
     ({ item, index }: { item: StoredMessage; index: number }) => {
       const prev = index > 0 ? filteredMessages[index - 1] : null;
@@ -1458,9 +1465,7 @@ export function ChatScreen({
           uploadProgress={uploadProgressMap[item.id] ?? null}
           onCancelUpload={handleCancelUpload}
           onReply={handleReply}
-          onPressReplyQuote={(rid) => {
-            jumpToId(rid).catch(() => {});
-          }}
+          onPressReplyQuote={handlePressReplyQuote}
           onToggleSelect={toggleSelectMsg}
           onOpenActions={handleOpenActions}
           onOpenMedia={handleOpenMedia}
@@ -1480,7 +1485,7 @@ export function ChatScreen({
       uploadProgressMap,
       handleCancelUpload,
       handleReply,
-      jumpToId,
+      handlePressReplyQuote,
       toggleSelectMsg,
       handleOpenActions,
       handleOpenMedia,

@@ -11,6 +11,7 @@ import {
   Modal,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Switch,
   Text,
@@ -35,6 +36,7 @@ import {
   User,
 } from 'lucide-react-native';
 import { coveAlert } from '../components/CoveDialog';
+import { exportDiagnosticLogText } from '../core/diagLog';
 import {
   createEncryptedBackupToFolder,
   deleteAllDataPermanently,
@@ -760,6 +762,19 @@ export function ProfileScreen({ onProfileChanged }: ProfileScreenProps) {
           </View>
           <Pressable onPress={handleCompactDb} style={styles.secondaryBtn}>
             <Text style={styles.secondaryBtnText}>OPTIMIZE STORAGE</Text>
+          </Pressable>
+          <Pressable
+            onPress={async () => {
+              try {
+                const text = await exportDiagnosticLogText();
+                await Share.share({ title: 'Cove Diagnostic Log', message: text });
+              } catch (err) {
+                coveAlert('Export failed', err instanceof Error ? err.message : 'Could not export log.');
+              }
+            }}
+            style={styles.secondaryBtn}
+          >
+            <Text style={styles.secondaryBtnText}>EXPORT DIAGNOSTIC LOG</Text>
           </Pressable>
         </View>
 

@@ -1077,8 +1077,28 @@ export async function processIncomingEnvelope(
       return { chatChanged: saved, vaultChanged, msg: stored };
     }
 
+    // Forward-compatibility: show "Update Cove" placeholder for unknown future message kinds
+    const placeholder: StoredMessage = {
+      id: envelope.id,
+      peerId: envelope.senderDeviceId,
+      senderId: envelope.senderDeviceId,
+      direction: 'received',
+      text: 'Update Cove to view this message.',
+      replyToId: null,
+      replyPreview: null,
+      mediaId: null,
+      mediaKind: null,
+      mediaRefJson: null,
+      mediaState: 'none',
+      status: 'delivered',
+      readReceiptSent: false,
+      editedAt: null,
+      starred: false,
+      createdAt: envelope.sentAt || Date.now(),
+    };
+    const savedUnknown = await saveMessage(placeholder).catch(() => false);
     await quarantineEnvelope(envelope, 'UNSUPPORTED_KIND');
-    return { chatChanged: false, vaultChanged: false, quarantined: true };
+    return { chatChanged: savedUnknown, vaultChanged: false, quarantined: true };
   } finally {
     inFlightIncoming.delete(envelope.id);
   }

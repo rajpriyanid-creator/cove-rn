@@ -28,6 +28,8 @@ import {
 import { AppLockGate } from './src/components/AppLockGate';
 import { CallOverlayHost } from './src/components/CallOverlay';
 import { coveAlert, CoveDialogHost } from './src/components/CoveDialog';
+import { ScreenErrorBoundary } from './src/components/ScreenErrorBoundary';
+import { logDiag } from './src/core/diagLog';
 import { cleanupOrphanedTempFiles, pruneViewCache } from './src/core/media';
 import {
   configureNotifications,
@@ -301,6 +303,7 @@ function CoveNavigator() {
         }
       },
       onAuthError: () => {
+        logDiag('warn', 'relay', 'auth_error_recover');
         recoverFromAuthError().catch(() => {});
       },
       onPeerPaired: async (remotePeer, conversationId) => {
@@ -425,53 +428,67 @@ function CoveNavigator() {
           }}
         >
           <Tab.Screen name="Calls">
-            {() => <CallsScreen refreshToken={callsRefresh} />}
+            {() => (
+              <ScreenErrorBoundary screen="Calls">
+                <CallsScreen refreshToken={callsRefresh} />
+              </ScreenErrorBoundary>
+            )}
           </Tab.Screen>
           <Tab.Screen name="Snap">
             {({ navigation }) => (
-              <SnapScreen
-                onSavedToVault={handleSavedToVault}
-                onSendToChat={(uri, kind, isMoment, caption) => {
-                  setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment, caption });
-                  setVaultRefresh((n) => n + 1);
-                  navigation.navigate('Chat');
-                }}
-              />
+              <ScreenErrorBoundary screen="Snap">
+                <SnapScreen
+                  onSavedToVault={handleSavedToVault}
+                  onSendToChat={(uri, kind, isMoment, caption) => {
+                    setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment, caption });
+                    setVaultRefresh((n) => n + 1);
+                    navigation.navigate('Chat');
+                  }}
+                />
+              </ScreenErrorBoundary>
             )}
           </Tab.Screen>
           <Tab.Screen name="Chat" options={{ swipeEnabled: !kbOpen && !chatSwipeLocked }}>
             {({ navigation }) => (
-              <ChatScreen
-                onOpenSnap={() => navigation.navigate('Snap')}
-                pendingSnap={pendingSnap}
-                onConsumePendingSnap={handleConsumePendingSnap}
-                jumpToMessageId={jumpToMessageId}
-                onConsumeJumpMessage={handleConsumeJumpMessage}
-                profileVersion={profileVersion}
-                refreshToken={chatRefresh}
-                onPeerChanged={handlePeerChanged}
-                onMediaChanged={handleSavedToVault}
-                onSwipeLockChange={handleChatSwipeLockChange}
-              />
+              <ScreenErrorBoundary screen="Chat">
+                <ChatScreen
+                  onOpenSnap={() => navigation.navigate('Snap')}
+                  pendingSnap={pendingSnap}
+                  onConsumePendingSnap={handleConsumePendingSnap}
+                  jumpToMessageId={jumpToMessageId}
+                  onConsumeJumpMessage={handleConsumeJumpMessage}
+                  profileVersion={profileVersion}
+                  refreshToken={chatRefresh}
+                  onPeerChanged={handlePeerChanged}
+                  onMediaChanged={handleSavedToVault}
+                  onSwipeLockChange={handleChatSwipeLockChange}
+                />
+              </ScreenErrorBoundary>
             )}
           </Tab.Screen>
           <Tab.Screen name="Vault">
             {({ navigation }) => (
-              <VaultScreen
-                refreshToken={vaultRefresh}
-                onShowInChat={(msgId) => {
-                  setJumpToMessageId(msgId);
-                  navigation.navigate('Chat');
-                }}
-                onSendToChat={(uri, kind) => {
-                  setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment: false });
-                  navigation.navigate('Chat');
-                }}
-              />
+              <ScreenErrorBoundary screen="Vault">
+                <VaultScreen
+                  refreshToken={vaultRefresh}
+                  onShowInChat={(msgId) => {
+                    setJumpToMessageId(msgId);
+                    navigation.navigate('Chat');
+                  }}
+                  onSendToChat={(uri, kind) => {
+                    setPendingSnap({ id: `${Date.now()}-${Math.random()}`, uri, kind, isMoment: false });
+                    navigation.navigate('Chat');
+                  }}
+                />
+              </ScreenErrorBoundary>
             )}
           </Tab.Screen>
           <Tab.Screen name="Profile">
-            {() => <ProfileScreen onProfileChanged={handleProfileChanged} />}
+            {() => (
+              <ScreenErrorBoundary screen="Profile">
+                <ProfileScreen onProfileChanged={handleProfileChanged} />
+              </ScreenErrorBoundary>
+            )}
           </Tab.Screen>
         </Tab.Navigator>
 
